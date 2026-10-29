@@ -1,8 +1,12 @@
 node_modules/
 .output/
+.release/
 .wxt/
 .env
 .env.*
 !.env.example
 coverage/
+.playwright-mcp/
+# Bản HTML trang Moodle đã lưu để dò selector — chứa sesskey và userid của tài khoản thật.
+course_page.html
 

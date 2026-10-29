@@ -40,50 +40,6 @@ body {
 ::-webkit-scrollbar-corner {
   background: rgba(8, 16, 35, 0.65);
 }
-.ai-shell {
-  position: relative;
-  overflow: hidden;
-  isolation: isolate;
-  background: #070b18;
-}
-.ai-shell::before,
-.ai-shell::after {
-  content: '';
-  position: absolute;
-  border-radius: 999px;
-  opacity: 0.55;
-  z-index: -1;
-  animation: drift 12s ease-in-out infinite alternate;
-}
-.ai-shell::before {
-  width: 270px;
-  height: 270px;
-  background: radial-gradient(circle, #725cff 0, transparent 68%);
-  top: -140px;
-  left: -100px;
-}
-.ai-shell::after {
-  width: 260px;
-  height: 260px;
-  background: radial-gradient(circle, #00d9bb 0, transparent 65%);
-  bottom: -150px;
-  right: -110px;
-  animation-delay: -6s;
-}
-.ai-grid {
-  background-image:
-    linear-gradient(rgba(135, 159, 255, 0.055) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(135, 159, 255, 0.055) 1px, transparent 1px);
-  background-size: 30px 30px;
-}
-.glass-card {
-  border: 1px solid rgba(139, 232, 186, 0.3);
-  background: linear-gradient(135deg, rgba(20, 48, 66, 0.9), rgba(10, 21, 43, 0.86));
-  box-shadow:
-    0 24px 64px rgba(0, 0, 0, 0.3),
-    inset 0 1px rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(20px);
-}
 .brand-orb {
   display: grid;
   place-items: center;
@@ -110,14 +66,6 @@ body {
 .status-panel {
   border: 1px solid rgba(124, 245, 223, 0.18);
   background: rgba(8, 16, 35, 0.54);
-}
-.pulse-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 100%;
-  background: #35f2d2;
-  box-shadow: 0 0 0 0 rgba(53, 242, 210, 0.6);
-  animation: pulse 2s infinite;
 }
 .ai-button {
   transition:
@@ -185,19 +133,6 @@ body {
 .switch:checked::after {
   transform: translateX(19px);
 }
-@keyframes drift {
-  to {
-    transform: translate(25px, 16px) scale(1.1);
-  }
-}
-@keyframes pulse {
-  70% {
-    box-shadow: 0 0 0 8px rgba(53, 242, 210, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(53, 242, 210, 0);
-  }
-}
 
 /* Compact popup inspired by a desktop control panel: calm mint, dark navy, clear gutters. */
 .reference-popup {
@@ -252,12 +187,20 @@ body {
 }
 .reference-power {
   color: #79f2b6;
-  font-size: 23px;
   text-shadow: 0 0 14px #4bdc96;
   transition:
     color 0.15s ease,
     text-shadow 0.15s ease,
     transform 0.15s ease;
+}
+.power-icon {
+  display: block;
+  width: 23px;
+  height: 23px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 2.25;
 }
 .reference-power.is-off {
   color: #64748b;
@@ -286,14 +229,6 @@ body {
   height: 1px;
   margin: 4px 0 11px;
   background: rgba(210, 255, 232, 0.12);
-}
-.reference-caption {
-  display: block;
-  margin-bottom: 7px;
-  color: #e9fff3;
-  text-align: center;
-  font-size: 13px;
-  font-weight: 800;
 }
 .reference-key {
   width: 100%;

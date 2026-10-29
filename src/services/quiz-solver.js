@@ -1,6 +1,13 @@
 import { settingsStore } from '../shared/settings-store.js';
 
 const VILAO_CHAT_COMPLETIONS_URL = 'https://api.vilao.ai/v1/chat/completions';
+const JSON_RESPONSE_FORMAT = { type: 'json_object' };
+
+function withNoThinkingPrompt(messages) {
+  return messages.map((message, index) => index === 0 && message.role === 'system'
+    ? { ...message, content: `/no_think\n${message.content}` }
+    : message);
+}
 
 function extractContent(response) {
   const content =
@@ -29,9 +36,6 @@ function extractContent(response) {
 // LLM hay bọc JSON trong ```json; bỏ hết rồi mới parse.
 function parseSuggestion(response) {
   const content = extractContent(response);
-
-  console.log('LLM raw response:', response);
-  console.log('LLM content:', content);
 
   if (!content || !content.trim()) {
     throw new Error('LLM trả về content rỗng.');
@@ -149,77 +153,91 @@ export async function suggestAnswer({ stem, type, quizName, options, assets }, {
     ? (quizVisionModel || 'gemini-3.8-flash')
     : llmModel;
 
-  console.group('===== LLM REQUEST =====');
-  console.log('STEM:', stem);
-  console.log('OPTIONS:', options);
-  console.log('ASSETS:', assets);
-  console.log('PROMPT:', prompt);
-  console.groupEnd();
+  const requestBody = {
+    model,
+    max_tokens: 5000,
+    response_format: JSON_RESPONSE_FORMAT,
+    // Yêu cầu tắt reasoning ở cả ba chỗ: tiền tố /no_think trong prompt,
+    // reasoning_effort và enable_thinking. Trước đây enable_thinking bật true
+    // trong khi hai chỗ kia lại tắt — gateway từ chối payload mâu thuẫn này.
+    reasoning_effort: 'none',
+    enable_thinking: false,
+    chat_template_kwargs: { enable_thinking: false },
 
-  const response = await fetch(llmEndpoint || VILAO_CHAT_COMPLETIONS_URL, {
-    method: 'POST',
+    messages: withNoThinkingPrompt([
+      {
+        role: 'system',
+        content:
+          'Bạn là trợ lý giải trắc nghiệm theo ngữ cảnh môn học. ' +
+          'Tuân thủ loại câu hỏi và quy tắc lựa chọn trong yêu cầu. ' +
+          'Với câu chỉ chọn một đáp án, hãy chọn phương án phù hợp nhất dù có phương án khác đúng theo nghĩa rộng. ' +
+          'Bắt buộc chỉ trả về đúng một JSON object. ' +
+          'Không markdown, không code block, không nội dung ngoài JSON. ' +
+          'JSON phải có đúng hai trường value và why. ' +
+          'value phải là một value trong danh sách hoặc "UNKNOWN".',
+      },
 
-    headers: {
-      'Content-Type': 'application/json',
-      ...(llmApiKey
-        ? {
-            Authorization: `Bearer ${llmApiKey}`,
-          }
-        : {}),
-    },
+      {
+        role: 'user',
+        content: userContent,
+      },
+    ]),
+  };
 
-    body: JSON.stringify({
-      model,
-      max_tokens: 800,
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(llmApiKey
+      ? {
+          Authorization: `Bearer ${llmApiKey}`,
+        }
+      : {}),
+  };
 
-      messages: [
-        {
-          role: 'system',
-          content:
-            'Bạn là trợ lý giải trắc nghiệm theo ngữ cảnh môn học. ' +
-            'Tuân thủ loại câu hỏi và quy tắc lựa chọn trong yêu cầu. ' +
-            'Với câu chỉ chọn một đáp án, hãy chọn phương án phù hợp nhất dù có phương án khác đúng theo nghĩa rộng. ' +
-            'Bắt buộc chỉ trả về đúng một JSON object. ' +
-            'Không markdown, không code block, không nội dung ngoài JSON. ' +
-            'JSON phải có đúng hai trường value và why. ' +
-            'value phải là một value trong danh sách hoặc "UNKNOWN".',
-        },
+  const endpoint = llmEndpoint || VILAO_CHAT_COMPLETIONS_URL;
+  const post = (body) =>
+    fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
 
-        {
-          role: 'user',
-          content: userContent,
-        },
-      ],
-    }),
-    signal,
-  });
+  let response = await post(requestBody);
 
-  console.log('HTTP STATUS:', response.status);
+  // Gateway không hiểu các trường tuỳ chọn thì trả 400/422. Thử lại với payload
+  // tối giản thay vì bỏ luôn câu hỏi — cùng cách llm-client.js xử lý.
+  if (response.status === 400 || response.status === 422) {
+    const fallbackBody = { ...requestBody };
+    delete fallbackBody.response_format;
+    delete fallbackBody.reasoning_effort;
+    delete fallbackBody.chat_template_kwargs;
+    delete fallbackBody.enable_thinking;
 
-  const responseData = await response.json();
+    response = await post(fallbackBody);
+  }
 
-  console.group('===== LLM RESPONSE =====');
-  console.log('STEM:', stem);
-  console.log('FULL RESPONSE:', responseData);
-  console.log(
-    'CONTENT:',
-    responseData?.choices?.[0]?.message?.content
-  );
-  console.log(
-    'FINISH REASON:',
-    responseData?.choices?.[0]?.finish_reason
-  );
-  console.log(
-    'MESSAGE:',
-    responseData?.choices?.[0]?.message
-  );
-  console.groupEnd();
-
+  // Kiểm tra HTTP trước khi đọc JSON: gateway lỗi thường trả về trang HTML,
+  // gọi response.json() ở đây sẽ ném SyntaxError thay vì thông báo rõ ràng.
   if (!response.ok) {
+    let detail = '';
+
+    try {
+      const payload = await response.json();
+      const message =
+        payload?.error?.message ||
+        (typeof payload?.error === 'string' ? payload.error : payload?.message);
+
+      if (typeof message === 'string') detail = ` ${message}`;
+    } catch {
+      // Gateways may return an HTML error page instead of JSON.
+    }
+
     throw new Error(
-      `LLM gateway trả về ${response.status}.`
+      `LLM gateway trả về ${response.status}.${detail}`
     );
   }
+
+  const responseData = await response.json();
 
   const parsed = parseSuggestion(responseData);
 

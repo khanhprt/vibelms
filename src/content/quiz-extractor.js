@@ -1,5 +1,6 @@
 import { QUIZ_DUMP_KEY } from '../shared/constants.js';
 import { settingsStore } from '../shared/settings-store.js';
+import { MESSAGE } from '../shared/constants.js';
 import { clickWithDelay } from '../shared/delays.js';
 import { readQuizDump } from '../shared/quiz-export.js';
 import { recordLessonFailure } from '../shared/run-log.js';
@@ -102,7 +103,7 @@ function readOptions(node) {
 function readAssets(node) {
   const qtext = node.querySelector('.qtext');
   return [...(qtext?.querySelectorAll('img') || [])]
-    .map((img) => ({ src: img.currentSrc || img.src || '', alt: clean(img.alt) }))
+    .map((img) => ({ src: img.currentSrc || img.src || '', alt: clean(img.alt), element: img }))
     .filter((asset) => asset.src);
 }
 
@@ -110,10 +111,11 @@ function readAssets(node) {
 // script rồi gửi data URL cho background, thay vì bắt gateway phải truy cập LMS.
 // Không để một ảnh lỗi làm hỏng cả câu hỏi text-only.
 async function toImageDataUrl(asset) {
+  const cleanAsset = (dataUrl) => ({ src: asset.src, alt: asset.alt, ...(dataUrl ? { dataUrl } : {}) });
   const detail = asset.alt || (/^data:/i.test(asset.src) ? 'Ảnh nhúng trong trang' : asset.src);
   if (/^data:image\//i.test(asset.src)) {
     logActivity('success', 'Đã chuẩn bị ảnh quiz cho Gemini', detail);
-    return { ...asset, dataUrl: asset.src };
+    return cleanAsset(asset.src);
   }
 
   try {
@@ -135,15 +137,71 @@ async function toImageDataUrl(asset) {
       'Đã chuẩn bị ảnh quiz cho Gemini',
       `${detail} · ${Math.ceil(blob.size / 1024)} KB · ${blob.type}`,
     );
-    return { ...asset, dataUrl };
+    return cleanAsset(dataUrl);
   } catch (error) {
+    let imageFailure = error;
+    try {
+      // Nếu CSP của Moodle chặn fetch trong content script, service worker có
+      // host permission sẽ tải bytes trực tiếp. Đây cũng tránh canvas bị taint
+      // khi ảnh thực tế được Moodle redirect sang nguồn không cùng origin.
+      const backgroundResult = await browser.runtime.sendMessage({
+        type: MESSAGE.FETCH_QUIZ_IMAGE,
+        url: asset.src,
+      });
+      if (backgroundResult?.ok && /^data:image\//i.test(backgroundResult.dataUrl || '')) {
+        logActivity('success', 'Đã chuẩn bị ảnh quiz qua service worker', detail);
+        return cleanAsset(backgroundResult.dataUrl);
+      }
+      if (backgroundResult?.error) throw new Error(`Service worker: ${backgroundResult.error}`);
+
+      // fetch() trong isolated world có thể bị CSP/connect-src của Moodle chặn dù
+      // chính thẻ img của câu hỏi được phép dùng session hiện tại. Nếu ảnh gốc
+      // chưa tải (lazy loading), tạo một Image cùng origin để trình duyệt tải nó
+      // theo ngữ cảnh trang trước khi đọc pixels qua canvas.
+      let image = asset.element;
+      if (!image?.naturalWidth || !image?.naturalHeight) {
+        image = new Image();
+        await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('Timed out loading rendered image')), 10_000);
+          image.onload = () => {
+            clearTimeout(timeout);
+            resolve();
+          };
+          image.onerror = () => {
+            clearTimeout(timeout);
+            reject(new Error('Rendered image could not be loaded'));
+          };
+          image.src = asset.src;
+        });
+      }
+      if (!image.naturalWidth || !image.naturalHeight) throw new Error('Image has no readable pixels');
+      const canvas = document.createElement('canvas');
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Canvas is unavailable');
+      context.drawImage(image, 0, 0);
+      const dataUrl = canvas.toDataURL('image/png');
+      if (!/^data:image\/png;base64,/i.test(dataUrl)) throw new Error('Canvas image is unavailable');
+      logActivity('success', 'Đã chuẩn bị ảnh quiz từ trang Moodle', detail);
+      return cleanAsset(dataUrl);
+    } catch (fallbackError) {
+      console.warn('Cannot use rendered quiz image fallback:', asset.src, fallbackError);
+      const primaryReason = error.message || String(error);
+      const fallbackReason = fallbackError.message || String(fallbackError);
+      imageFailure = new Error(`fetch: ${primaryReason} · ảnh trên trang: ${fallbackReason}`);
+      if (imageFailure !== error) {
+        logActivity('warn', 'Không thể tải ảnh quiz cho Gemini', `${detail} · ${imageFailure.message}`);
+        return cleanAsset();
+      }
+    }
     console.warn('Không thể đọc ảnh quiz để gửi AI:', asset.src, error);
     logActivity(
       'warn',
       'Không thể tải ảnh quiz cho Gemini',
       `${detail} · ${error.message || String(error)}`,
     );
-    return asset;
+    return cleanAsset();
   }
 }
 
@@ -244,13 +302,11 @@ async function mergeIntoDump(meta, questions) {
 
 async function requestSuggestionWithRetry(question, maxRetries = 3) {
   let lastError = null;
+  let attemptsUsed = 0;
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    attemptsUsed = attempt;
     try {
-      console.log(
-        `Gọi LLM lần ${attempt}/${maxRetries}:`,
-        question.name || question.qno || question.stem
-      );
 
       const answer = await browser.runtime.sendMessage({
         type: 'SUGGEST_QUIZ_ANSWER',
@@ -274,9 +330,8 @@ async function requestSuggestionWithRetry(question, maxRetries = 3) {
         throw new Error(answer.error);
       }
 
-      // Response tồn tại nhưng không có đáp án
-      // Không coi đây là lỗi kỹ thuật để retry vô hạn.
-      return answer;
+      // UNKNOWN/content rỗng cũng phải dùng hết ba lượt thử trước khi fallback.
+      throw new Error(answer?.why || 'LLM không đưa ra đáp án hợp lệ.');
 
     } catch (error) {
       lastError = error;
@@ -299,9 +354,6 @@ async function requestSuggestionWithRetry(question, maxRetries = 3) {
       // Nghỉ một chút trước khi thử lại
       const delayMs = 700 * attempt;
 
-      console.log(
-        `Chờ ${delayMs}ms rồi retry...`
-      );
 
       await new Promise((resolve) =>
         setTimeout(resolve, delayMs)
@@ -309,9 +361,9 @@ async function requestSuggestionWithRetry(question, maxRetries = 3) {
     }
   }
 
-  throw lastError || new Error(
-    'Không gọi được LLM sau nhiều lần thử.'
-  );
+  const exhausted = lastError || new Error('Không gọi được LLM sau nhiều lần thử.');
+  exhausted.retriesExhausted = attemptsUsed >= maxRetries;
+  throw exhausted;
 }
 
 // Gọi AI rồi tự chọn đáp án. Không còn panel hiển thị nên chỉ trả kết quả và ghi log.
@@ -375,6 +427,20 @@ async function askSuggestion(question) {
     };
 
   } catch (error) {
+    // Chỉ đoán ngẫu nhiên sau khi đã thực sự dùng hết ba lần gọi AI; lỗi cấu hình
+    // (API key/tài khoản) vẫn được báo thẳng thay vì âm thầm chọn đáp án.
+    if (error?.retriesExhausted && question.options?.length) {
+      const option = question.options[Math.floor(Math.random() * question.options.length)];
+      const clicked = await clickQuestionOptionByValue(question, option.value);
+      logActivity(
+        clicked ? 'warn' : 'error',
+        clicked
+          ? `AI thất bại 3 lần — chọn ngẫu nhiên đáp án quiz (${label})`
+          : `AI thất bại 3 lần — không chọn được đáp án ngẫu nhiên (${label})`,
+        option.label,
+      );
+      if (clicked) return { success: true, random: true, value: option.value, label: option.label };
+    }
     // Gọi AI/API bị lỗi
     await recordLessonFailure(error.message || String(error), {
       stage: 'quiz-answer', question: question.stem, questionKey: question.name,
@@ -394,7 +460,6 @@ async function askSuggestion(question) {
 async function processQuizQuestions(questions) {
   const jobs = questions.filter((question) => question.options?.length);
 
-  console.log(`Tìm thấy ${jobs.length} câu có lựa chọn`);
 
   let allQuestionsSuccessful = true;
   let successCount = 0;
@@ -420,10 +485,6 @@ async function processQuizQuestions(questions) {
       if (previousResult.success) {
         successCount++;
 
-        console.log(
-          `AI câu ${i + 1}/${jobs.length} đã thành công trước đó:`,
-          previousResult
-        );
 
         continue;
       }
@@ -451,7 +512,6 @@ async function processQuizQuestions(questions) {
       // Lưu vào sessionStorage để nếu Moodle reload thì vẫn nhớ câu đã xử lý
       saveAnsweredQuestion(currentAttemptId, questionKey, aiResult);
 
-      console.log(`AI câu ${i + 1}/${jobs.length} thành công:`, aiResult);
       continue;
     }
 
@@ -485,7 +545,6 @@ async function processQuizQuestions(questions) {
   if (allQuestionsSuccessful && successCount === jobs.length) {
     // Đã từng bấm Hoàn thành trong lần load này rồi
     if (currentAttemptId !== null && wasFinishClicked(currentAttemptId)) {
-      console.log('Attempt này đã bấm Hoàn thành trước đó, bỏ qua.');
       return;
     }
 
@@ -502,7 +561,6 @@ async function processQuizQuestions(questions) {
 
     await clickWithDelay(finishButton);
 
-    console.log('Đã bấm nút Hoàn thành.');
 
     logActivity('success', 'Đã bấm Hoàn thành quiz');
     return;
@@ -756,12 +814,6 @@ async function clickQuestionOptionByValue(question, value) {
     return false;
   }
 
-  console.log(
-    'Đã click:',
-    question.name,
-    'value =',
-    value
-  );
 
   return true;
 }
@@ -992,10 +1044,6 @@ export function mountQuizExtractor(provider) {
     ) {
       startClicked = true;
 
-      console.log(
-        'AutoStart: đang bấm nút bắt đầu quiz.',
-        startButton
-      );
 
       await clickWithDelay(startButton);
 
@@ -1032,10 +1080,6 @@ export function mountQuizExtractor(provider) {
       findFinalConfirmButton();
 
     if (finalConfirmButton) {
-      console.log(
-        'Phát hiện modal xác nhận nộp bài:',
-        finalConfirmButton
-      );
 
       const meta = readQuizMeta();
 
@@ -1044,9 +1088,6 @@ export function mountQuizExtractor(provider) {
         meta.attemptId !== null &&
         wasConfirmClicked(meta.attemptId)
       ) {
-        console.log(
-          'Attempt này đã xác nhận nộp bài trước đó, bỏ qua.'
-        );
 
         logActivity('info', 'Đã xác nhận nộp bài trước đó'
         );
@@ -1062,10 +1103,6 @@ export function mountQuizExtractor(provider) {
       logActivity('info', 'Đang xác nhận nộp bài cuối cùng...'
       );
 
-      console.log(
-        'Đang bấm nút xác nhận cuối:',
-        finalConfirmButton
-      );
 
       const clicked =
         await clickWithDelay(finalConfirmButton);
@@ -1095,9 +1132,6 @@ export function mountQuizExtractor(provider) {
         return;
       }
 
-      console.log(
-        'Đã click xác nhận Nộp bài và kết thúc.'
-      );
 
       logActivity('info', 'Đã xác nhận nộp bài'
       );
@@ -1109,9 +1143,6 @@ export function mountQuizExtractor(provider) {
     // 1. TRANG SUMMARY
     // =========================================
     if (isQuizSummaryPage()) {
-      console.log(
-        'Phát hiện trang Summary của quiz.'
-      );
 
       logActivity('info', 'Đã vào trang Summary · không gọi LLM lại'
       );
@@ -1122,9 +1153,6 @@ export function mountQuizExtractor(provider) {
         findSubmitAllButton();
 
       if (!submitAllButton) {
-        console.log(
-          'Trang Summary nhưng chưa thấy nút Nộp bài và kết thúc.'
-        );
 
         logActivity('info', 'Đã vào trang Summary · chưa thấy nút Nộp bài và kết thúc'
         );
@@ -1132,19 +1160,12 @@ export function mountQuizExtractor(provider) {
         return;
       }
 
-      console.log(
-        'Tìm thấy nút Nộp bài và kết thúc:',
-        submitAllButton
-      );
 
       // Nếu đã click submit trước đó thì không click lại
       if (
         meta.attemptId !== null &&
         wasSubmitClicked(meta.attemptId)
       ) {
-        console.log(
-          'Attempt này đã bấm Nộp bài và kết thúc trước đó, bỏ qua.'
-        );
 
         logActivity('info', 'Đã bấm Nộp bài và kết thúc trước đó'
         );
@@ -1160,9 +1181,6 @@ export function mountQuizExtractor(provider) {
       logActivity('info', 'Đang bấm Nộp bài và kết thúc...'
       );
 
-      console.log(
-        'Đang bấm Nộp bài và kết thúc...'
-      );
 
     const clicked = await clickWithDelay(submitAllButton);
 
@@ -1187,9 +1205,6 @@ export function mountQuizExtractor(provider) {
       return;
     }
 
-    console.log(
-      'Đã bấm Nộp bài và kết thúc.'
-    );
 
     // Modal thường được tạo bằng JS sau click.
     // MutationObserver sẽ bắt nó.
@@ -1226,13 +1241,6 @@ export function mountQuizExtractor(provider) {
       meta.attemptId !== null &&
       meta.attemptId !== currentAttemptId
     ) {
-      console.log(
-        'Phát hiện attempt mới:',
-        currentAttemptId,
-        '->',
-        meta.attemptId,
-        'Reset trạng thái RAM.'
-      );
 
       autoAnsweredQuestions.clear();
 
@@ -1249,12 +1257,6 @@ export function mountQuizExtractor(provider) {
     if (meta.attemptId !== null) {
       restoreAnsweredQuestions(meta.attemptId);
 
-      console.log(
-        'Đã restore trạng thái câu hỏi của attempt:',
-        meta.attemptId,
-        'Số câu đã nhớ:',
-        autoAnsweredQuestions.size
-      );
 
       // =======================================
       // 3. GHI NHỚ ATTEMPT HIỆN TẠI

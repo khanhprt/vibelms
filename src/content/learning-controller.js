@@ -2,7 +2,7 @@ import { MESSAGE } from '../shared/constants.js';
 import { settingsStore } from '../shared/settings-store.js';
 import { nextLessonDelayMs, waitClickDelay } from '../shared/delays.js';
 import { syncCourseStatusPanel } from './course-status-panel.js';
-import { markAutoResumeAfterLogin, rememberCurrentActivity, resumeLowestProgressCourse, finishCourseAndResume, stopAutoResume, wasQuizOrForumInitiallyCompleted } from './auto-resume.js';
+import { markAutoResumeAfterLogin, rememberCurrentActivity, resumeLowestProgressCourse, finishCourseAndResume, stopAutoResume, wasQuizOrForumInitiallyCompleted, isCurrentActivityLastInCourseSnapshot, hasCurrentCourseActivitySnapshot } from './auto-resume.js';
 import { forumRequiresTask, isCurrentForumCompleted, mountForumHelper } from './forum-helper.js';
 import { mountQuizExtractor } from './quiz-extractor.js';
 import { ensureLearningSession, finishLearningSession, recordLessonFailure } from '../shared/run-log.js';
@@ -14,6 +14,9 @@ const needsManualAction = () =>
   location.pathname.startsWith('/mod/quiz/') ||
   (location.pathname.startsWith('/mod/forum/') && forumRequiresTask());
 const ACTIVITY_NAVIGATION_KEY = 'vernal:activity-navigation-pending';
+// Nhịp canh xem click Next có thực sự dẫn tới chuyển trang hay không.
+const ADVANCED_GUARD_MS = 5_000;
+const manualCompletionSelector = '[data-region="activity-information"] [data-action="toggle-manual-completion"]';
 const activityNavigationSelector = [
   '#next-activity-link', '#prev-activity-link', 'a[rel="next"]', 'a[rel="prev"]',
   '.activity-navigation a', '[data-region="activity-navigation"] a',
@@ -36,6 +39,7 @@ export function createLearningController(provider) {
   let observer;
   let coursePanelTimer;
   let coursePanelSynced = false;
+  let coursePanelCardCount = -1;
   let nextLessonTimer;
   let nextLessonSource;
   let nextLessonStartedAt;
@@ -44,6 +48,7 @@ export function createLearningController(provider) {
   let checkingCompletion = false;
   let advancing = false;
   let activityState = { url: location.href, completed: false, advanced: false };
+  let advancedGuardTimer;
   let quizCleanup;
   let quizMounted = false;
   let enabled = true;
@@ -81,6 +86,7 @@ export function createLearningController(provider) {
         return false;
       sessionStorage.removeItem(ACTIVITY_NAVIGATION_KEY);
       if (usableNextButton(provider) || document.querySelector(activityNavigationSelector)) return false;
+      if (document.querySelector(manualCompletionSelector)) return false;
       logActivity('info', 'Trang đích sau Next không còn điều hướng activity — kết thúc course', location.pathname);
       settingsStore.get().then(settings => {
         if (!enabled) return;
@@ -118,6 +124,7 @@ export function createLearningController(provider) {
     rememberCurrentActivityIfNeeded();
     if (activityState.url !== location.href) {
       clearTimeout(nextLessonTimer);
+      clearTimeout(advancedGuardTimer);
       nextLessonSource = undefined;
       activityState = { url: location.href, completed: false, advanced: false };
       logActivity('info', 'Chuyển trang', `${location.hostname}${location.pathname}`);
@@ -157,6 +164,8 @@ export function createLearningController(provider) {
       if (!(await allowedHere())) return { ok: false, reason: 'domain-not-allowed' };
       if (!enabled || state !== activityState || state.url !== location.href || !state.completed)
         return { ok: false, reason: 'activity-changed' };
+      if (!(await markManualCompletion(state, automatic)))
+        return { ok: false, reason: 'manual-completion-pending' };
       // Trên trang /mod/ không còn "Hoạt động tiếp theo" nghĩa là đã ở cuối khóa.
       // Dò lại sau nhịp chờ để tránh kết luận khi Moodle chưa dựng xong khối điều hướng.
       let button = usableNextButton(provider);
@@ -166,6 +175,16 @@ export function createLearningController(provider) {
           return { ok: false, reason: 'activity-changed' };
         button = usableNextButton(provider);
         if (!button) {
+          // Khi có snapshot danh sách course, chỉ activity cuối mới được phép kết
+          // thúc course. Áp dụng cho mọi module, không riêng quiz/forum.
+          if (hasCurrentCourseActivitySnapshot() && !isCurrentActivityLastInCourseSnapshot()) {
+            logActivity(
+              'warn',
+              'Không có Next nhưng activity chưa phải bài cuối theo danh sách course',
+              location.pathname,
+            );
+            return { ok: false, reason: 'next-missing-before-course-end' };
+          }
           const started = finishCourseAndResume({ resume: settings.autoResumeCourse });
           if (started) {
             state.advanced = true;
@@ -188,6 +207,18 @@ export function createLearningController(provider) {
         }
         return { ok: false };
       }
+      // Cờ `advanced` chỉ được xoá khi URL đổi. Nếu click không dẫn tới chuyển
+      // trang (Moodle chặn, nút không gắn handler, điều hướng bị huỷ) thì cờ kẹt
+      // vĩnh viễn và mọi lần Next sau đều bị chặn ở nhánh 'activity-incomplete'
+      // mà không log gì. Hẹn giờ canh: URL không đổi sau một nhịp thì coi như
+      // click hỏng và mở lại để lần tới thử tiếp.
+      clearTimeout(advancedGuardTimer);
+      advancedGuardTimer = setTimeout(() => {
+        if (activityState.advanced && activityState.url === location.href) {
+          activityState.advanced = false;
+          logActivity('warn', 'Bấm "Hoạt động tiếp theo" nhưng trang không chuyển — sẽ thử lại');
+        }
+      }, ADVANCED_GUARD_MS);
       state.advanced = true;
       rememberActivityNavigation();
       button.click();
@@ -200,6 +231,38 @@ export function createLearningController(provider) {
     } finally {
       advancing = false;
     }
+  }
+
+  // Dùng chung cho mọi module, sau khi xử lý xong nội dung và trước cả Next/kết thúc khóa.
+  // Chỉ bấm mark-done; mark-undone là xác nhận Moodle đã lưu, không được bấm lại.
+  async function markManualCompletion(state, automatic = false) {
+    const controls = () => [...document.querySelectorAll(manualCompletionSelector)];
+    const button = controls().find(control => control.getAttribute('data-toggletype') === 'manual:mark-done');
+    if (!button) return true;
+    const cmid = button.getAttribute('data-cmid');
+    const canContinue = async () => {
+      const settings = await settingsStore.get();
+      return enabled && state === activityState && state.url === location.href &&
+        (!automatic || settings.autoNextLesson) && await allowedHere();
+    };
+    if (!(await canContinue()) || button.isConnected === false || button.disabled ||
+      button.getAttribute('aria-disabled') === 'true') return false;
+    button.click();
+    // Moodle cập nhật nút qua AJAX; nhịp click có thể bằng 0 nên phải đợi trạng thái thật.
+    for (let attempt = 0; attempt < 40; attempt++) {
+      if (!(await canContinue())) return false;
+      const confirmed = controls().some(control =>
+        control.getAttribute('data-cmid') === cmid &&
+        control.getAttribute('data-toggletype') === 'manual:mark-undone');
+      if (confirmed) {
+        logActivity('success', 'Moodle đã ghi nhận đánh dấu hoàn thành', location.pathname);
+        await waitClickDelay();
+        return canContinue();
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    logActivity('warn', 'Chưa xác nhận được đánh dấu hoàn thành — giữ lại hoạt động hiện tại', location.pathname);
+    return false;
   }
 
   async function checkActivityCompletion() {
@@ -353,6 +416,12 @@ export function createLearningController(provider) {
         return { ok: true, loggingOut: true };
       }
       logActivity('info', 'Đang gửi biểu mẫu đăng nhập tự động');
+      // Provider chung không có `login`; mọi provider có nút đăng nhập đều phải
+      // kèm theo nó. Chặn ở đây để thêm provider mới không ném TypeScript-style
+      // TypeError giữa chừng luồng.
+      if (typeof provider.login !== 'function') {
+        return { ok: false, reason: 'login-unsupported' };
+      }
       sessionStorage.setItem(loginFlowKey, 'submitted');
       const result = provider.login({ username: settings.pttc1Username, password: settings.pttc1Password });
       loginSubmitted = Boolean(result.ok);
@@ -402,15 +471,47 @@ export function createLearningController(provider) {
   }
 
   function mountActivityHelpers() {
-    if (wasQuizOrForumInitiallyCompleted()) {
+    const initiallyCompleted = wasQuizOrForumInitiallyCompleted();
+    // Moodle có thể đánh dấu Forum là đã xem dù chưa đăng bài. Chỉ giữ nó lại để
+    // xử lý thủ công trong trường hợp không còn Next nhưng snapshot course cho biết
+    // đây chưa phải activity cuối; các trường hợp snapshot khác vẫn được bỏ qua.
+    const blockedForumBeforeCourseEnd = initiallyCompleted &&
+      location.pathname.startsWith('/mod/forum/') && forumRequiresTask() &&
+      !usableNextButton(provider) && !isCurrentActivityLastInCourseSnapshot();
+    if (initiallyCompleted && !blockedForumBeforeCourseEnd) {
       if (skippedInitiallyCompletedUrl === location.href) return;
       skippedInitiallyCompletedUrl = location.href;
       logActivity('info', 'Quiz/forum đã hoàn thành từ đầu course, bỏ qua theo snapshot', location.pathname);
-      waitClickDelay().then(() => {
+      const state = activityState;
+      waitClickDelay().then(async () => {
         if (!enabled || skippedInitiallyCompletedUrl !== location.href) return;
+        if (!(await allowedHere()) || !(await markManualCompletion(state))) {
+          skippedInitiallyCompletedUrl = undefined;
+          return;
+        }
         const button = usableNextButton(provider);
         if (!button) {
-          logActivity('warn', 'Không có Next để bỏ qua quiz/forum đã hoàn thành', location.pathname);
+          if (!isCurrentActivityLastInCourseSnapshot()) {
+            logActivity(
+              'warn',
+              'Không có Next nhưng activity chưa được xác nhận là bài cuối',
+              location.pathname,
+            );
+            return;
+          }
+          // Quiz/forum này đã hoàn tất trước khi bắt đầu course. Nếu nó cũng là activity
+          // cuối, không có Next là tín hiệu kết thúc khóa chứ không phải lỗi điều hướng.
+          settingsStore.get().then(settings => {
+            if (!enabled || skippedInitiallyCompletedUrl !== location.href) return;
+            const started = finishCourseAndResume({ resume: settings.autoResumeCourse });
+            activityState.courseFinished = started;
+            activityState.returningToCourses = started && settings.autoResumeCourse;
+            logActivity(
+              'success',
+              'Quiz/forum đã hoàn thành là hoạt động cuối — kết thúc khóa',
+              settings.autoResumeCourse ? 'Đang quay về danh sách khóa học' : 'Đã kết thúc khóa',
+            );
+          });
           return;
         }
         button.click();
@@ -428,6 +529,12 @@ export function createLearningController(provider) {
     }
   }
 
+  function dashboardCourseCardCount() {
+    return document.querySelectorAll(
+      '.card.dashboard-card, .coursebox, [data-region="course-content"] .card, .course-card, .courses-view-course-item, li.course',
+    ).length;
+  }
+
   function observePage() {
     observer?.disconnect();
     observeNextActivityClicks();
@@ -436,17 +543,16 @@ export function createLearningController(provider) {
       watchCurrentVideo();
       checkActivityCompletion();
       tryResumeCourse();
-      if (
-        location.pathname.startsWith('/my/') &&
-        !coursePanelSynced &&
-        document.querySelector(
-          '.card.dashboard-card, .coursebox, [data-region="course-content"] .card',
-        )
-      ) {
+      const cardCount = location.pathname.startsWith('/my/') ? dashboardCourseCardCount() : 0;
+      // RemUI thay toàn bộ danh sách card sau khi người dùng chọn "Tất cả".
+      // Đồng bộ lại panel khi số card thay đổi; cờ cũ chỉ đồng bộ lần đầu nên
+      // panel bị kẹt ở 12 course dù DOM đã có đủ course.
+      if (cardCount && (!coursePanelSynced || cardCount !== coursePanelCardCount)) {
         clearTimeout(coursePanelTimer);
         coursePanelTimer = setTimeout(async () => {
           const settings = await settingsStore.get();
           coursePanelSynced = true;
+          coursePanelCardCount = dashboardCourseCardCount();
           syncCourseStatusPanel(settings.showCourseStatus);
         }, 350);
       }
@@ -467,11 +573,13 @@ export function createLearningController(provider) {
     if (value === enabled) return;
     enabled = value;
     clearTimeout(nextLessonTimer);
+    clearTimeout(advancedGuardTimer);
     clearInterval(completionTimer);
     clearTimeout(coursePanelTimer);
     nextLessonTimer = undefined;
     nextLessonSource = undefined;
     coursePanelSynced = false;
+    coursePanelCardCount = -1;
 
     if (!enabled) {
       activityState.returningToCourses = false;

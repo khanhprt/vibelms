@@ -6,6 +6,15 @@ import { getActiveTab, sendToActiveTab } from '../../src/shared/browser.js';
 import { settingsStore } from '../../src/shared/settings-store.js';
 import { exportSettingsFile, readSettingsFile } from '../../src/shared/settings-file.js';
 
+function PowerIcon() {
+  return (
+    <svg className="power-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="M12 2v10" />
+      <path d="M6.2 5.8a8 8 0 1 0 11.6 0" />
+    </svg>
+  );
+}
+
 function connectionStatusText(result) {
   const detail = result?.error ? ` (${result.error})` : '';
   return `Không kết nối được với tab LMS. Kiểm tra quyền truy cập trang web của extension, rồi tải lại tab.${detail}`;
@@ -210,7 +219,7 @@ function Popup() {
             aria-label={powerOn ? 'Tắt Vernal' : 'Bật Vernal'}
             title={powerOn ? 'Tắt Vernal' : 'Bật Vernal'}
           >
-            ⏻
+            <PowerIcon />
           </button>
         </header>
         <section className="home-summary mt-5">
@@ -350,6 +359,20 @@ function Popup() {
   );
 }
 
+// Chỉ ghi lại đúng các khoá form này sở hữu. `settings` được merge từ toàn bộ
+// storage khi mở màn hình, nên gửi cả `...settings` đi sẽ ghi đè mọi công tắc
+// người dùng vừa đổi ở màn trước hoặc trong trang Cài đặt.
+const INLINE_SETTINGS_KEYS = [
+  'pttc1Username',
+  'pttc1Password',
+  'pttc1AutoLogin',
+  'nextLessonDelaySeconds',
+  'clickDelaySeconds',
+  'llmModel',
+  'quizVisionModel',
+  'llmApiKey',
+];
+
 function InlineSettings({ onBack }) {
   const [settings, setSettings] = useState({
     pttc1Username: '',
@@ -376,12 +399,19 @@ function InlineSettings({ onBack }) {
   const update = (key, value) => setSettings((current) => ({ ...current, [key]: value }));
   async function save(event) {
     event.preventDefault();
-    const { pttc1Password, llmApiKey, ...rest } = settings;
-    await settingsStore.patch({
-      ...rest,
-      ...(pttc1Password ? { pttc1Password } : {}),
-      ...(llmApiKey ? { llmApiKey } : {}),
-    });
+    // Ô mật khẩu và API key để trống nghĩa là "giữ nguyên", nên chỉ ghai khi
+    // người dùng thực sự nhập — không bao giờ ghi đè bằng chuỗi rỗng.
+    const changes = {};
+
+    for (const key of INLINE_SETTINGS_KEYS) {
+      if (key === 'pttc1Password' || key === 'llmApiKey') {
+        if (settings[key]) changes[key] = settings[key];
+      } else {
+        changes[key] = settings[key];
+      }
+    }
+
+    await settingsStore.patch(changes);
     setSettings((current) => ({ ...current, pttc1Password: '', llmApiKey: '' }));
     setSaved(true);
   }

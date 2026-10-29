@@ -11,7 +11,7 @@ async function settle() {
   for (let i = 0; i < 40; i++) await Promise.resolve();
 }
 
-async function setup(path, overrides = {}, {storage = new Map(), providerOverrides = {}, docOverrides = {}, logFailure = false, logHangs = false, realResume = false, initiallyComplete = false} = {}) {
+async function setup(path, overrides = {}, {storage = new Map(), providerOverrides = {}, docOverrides = {}, logFailure = false, logHangs = false, realResume = false, initiallyComplete = false, initiallyCompleteIsLast = true, hasCourseSnapshot = false} = {}) {
   const settings = {
     extensionEnabled: true, allowedDomains: [], autoResumeCourse: true,
     autoPlayVideo: false, autoNextLesson: false, nextLessonDelaySeconds: 5,
@@ -48,9 +48,12 @@ async function setup(path, overrides = {}, {storage = new Map(), providerOverrid
     setTimeout: (callback, ms) => { timers.set(++id, { callback, ms }); return id; },
     clearTimeout: key => timers.delete(key), setInterval: () => ++id, clearInterval: () => {},
     nextLessonDelayMs: seconds => seconds * 1000, waitClickDelay: waitedMs => delay(waitedMs),
-    syncCourseStatusPanel: () => {}, autoBindLocalAccount: async () => {},
+    syncCourseStatusPanel: () => {},
     markAutoResumeAfterLogin: () => calls.mark++, rememberCurrentActivity: () => {},
-    wasQuizOrForumInitiallyCompleted: () => initiallyComplete, resumeLowestProgressCourse: options => {
+    wasQuizOrForumInitiallyCompleted: () => initiallyComplete,
+    isCurrentActivityLastInCourseSnapshot: () => initiallyCompleteIsLast,
+    hasCurrentCourseActivitySnapshot: () => hasCourseSnapshot,
+    resumeLowestProgressCourse: options => {
       calls.resumeOptions.push(options);
       calls.resume++;
     },
@@ -94,6 +97,61 @@ test('baseline-complete quiz is skipped without mounting its helper', async () =
   assert.equal(env.calls.quiz, 0);
   assert.equal(env.calls.forum, 0);
   assert.equal(env.calls.next, 1);
+  env.controller.destroy();
+});
+
+test('a baseline-complete final quiz returns to the course list when Next is absent', async () => {
+  const env = await setup('/mod/quiz/view.php?id=1', {}, {
+    initiallyComplete: true,
+    providerOverrides: { findNextButton: () => null },
+  });
+  await settle();
+  assert.equal(env.calls.verify, 1);
+  assert.equal((await env.controller.handleMessage({ type: 'status' })).courseFinished, true);
+  env.controller.destroy();
+});
+
+test('a baseline-complete forum needing a post is not skipped only when buttonless and not last', async () => {
+  const env = await setup('/mod/forum/view.php?id=1', {}, {
+    initiallyComplete: true,
+    initiallyCompleteIsLast: false,
+    providerOverrides: { findNextButton: () => null },
+  });
+  await settle();
+  assert.equal(env.calls.forum, 1);
+  assert.equal(env.calls.next, 0);
+  assert.equal(env.calls.verify, 0);
+  env.controller.destroy();
+});
+
+test('a baseline-complete forum is skipped when it has a usable Next button', async () => {
+  const env = await setup('/mod/forum/view.php?id=1', {}, { initiallyComplete: true });
+  await settle();
+  assert.equal(env.calls.forum, 0);
+  assert.equal(env.calls.next, 1);
+  env.controller.destroy();
+});
+
+test('a buttonless baseline-complete activity that is not last does not finish the course', async () => {
+  const env = await setup('/mod/quiz/view.php?id=1', {}, {
+    initiallyComplete: true,
+    initiallyCompleteIsLast: false,
+    providerOverrides: { findNextButton: () => null },
+  });
+  await settle();
+  assert.equal(env.calls.verify, 0);
+  env.controller.destroy();
+});
+
+test('a completed non-forum activity without Next does not finish when the course snapshot says it is not last', async () => {
+  const env = await setup('/mod/resource/view.php?id=1', {}, {
+    hasCourseSnapshot: true,
+    initiallyCompleteIsLast: false,
+    providerOverrides: { findNextButton: () => null },
+  });
+  const result = await env.controller.handleMessage({ type: 'next' });
+  assert.equal(result.reason, 'next-missing-before-course-end');
+  assert.equal(env.calls.verify, 0);
   env.controller.destroy();
 });
 
@@ -346,7 +404,7 @@ test('controller startup opens content in a directly opened course section', asy
 });
 
 test('the resume command stays in the open course section instead of returning to the course list', async () => {
-  const first = { href: 'https://lms.pttc1.edu.vn/mod/resource/view.php?id=123', getAttribute: () => null };
+  const first = { href: 'https://lms.pttc1.edu.vn/mod/videotime/view.php?id=123', getAttribute: () => null };
   const env = await setup('/course/view.php?id=21357&section=1', { autoResumeCourse: false }, {
     realResume: true,
     docOverrides: { querySelectorAll: selector => selector.startsWith('li.activity') ? [] : [first] },
@@ -402,24 +460,127 @@ test('disabled course resume keeps the last activity open instead of returning',
   env.controller.destroy();
 });
 
-test('last activity returns to courses without waiting for a manual completion marker', async () => {
+function manualCompletionControl(env, { confirmOnClick = false, completed = false } = {}) {
+  let toggletype = completed ? 'manual:mark-undone' : 'manual:mark-done';
+  let clicks = 0;
+  const control = {
+    isConnected: true,
+    getAttribute: name => name === 'data-toggletype' ? toggletype : name === 'data-cmid' ? '1' : null,
+    click: () => { clicks++; if (confirmOnClick) toggletype = 'manual:mark-undone'; },
+  };
+  env.doc.querySelectorAll = selector => selector.includes('toggle-manual-completion') ? [control] : [];
+  return { control, clicks: () => clicks, confirm: () => { toggletype = 'manual:mark-undone'; } };
+}
+
+async function tickCompletionPoll(env) {
+  const entry = [...env.timers.entries()].find(([, timer]) => timer.ms === 250);
+  assert.ok(entry, 'waiting for Moodle confirmation');
+  env.timers.delete(entry[0]);
+  entry[1].callback();
+  await settle();
+}
+
+test('last activity waits for Moodle manual completion before returning to courses', async () => {
   const env = await setup('/mod/videotime/view.php?id=1');
   env.provider.findNextButton = () => null;
-  let confirmed = false;
-  let clicks = 0;
-  const mark = {isConnected: true, click: () => clicks++};
-  env.doc.querySelector = selector => {
-    if (selector.includes('manual:mark-done')) return confirmed ? null : mark;
-    if (selector.includes('manual:undo')) return confirmed ? {} : null;
-    return null;
-  };
-  await env.controller.handleMessage({type: 'next'});
-  await env.controller.handleMessage({type: 'next'});
-  assert.equal(clicks, 0);
+  const mark = manualCompletionControl(env);
+  const pending = env.controller.handleMessage({type: 'next'});
+  await settle();
+  assert.equal(mark.clicks(), 1);
+  assert.equal(env.calls.verify, 0);
+  mark.confirm();
+  await tickCompletionPoll(env);
+  await pending;
   assert.equal(env.calls.verify, 1);
-  confirmed = true;
+  env.controller.destroy();
+});
+
+test('all activity types mark manual completion after their task and before Next', async () => {
+  for (const path of ['/mod/videotime/view.php?id=1', '/mod/resource/view.php?id=1',
+    '/mod/folder/view.php?id=1', '/mod/page/view.php?id=1', '/mod/url/view.php?id=1',
+    '/mod/book/view.php?id=1', '/mod/assign/view.php?id=1', '/mod/forum/view.php?id=1',
+    '/mod/quiz/review.php?attempt=9']) {
+    const env = await setup(path);
+    const mark = manualCompletionControl(env);
+    if (path.includes('/forum/')) {
+      assert.equal((await env.controller.handleMessage({type: 'next'})).reason, 'activity-incomplete');
+      assert.equal(mark.clicks(), 0);
+      env.completeForum();
+    }
+    const pending = env.controller.handleMessage({type: 'next'});
+    await settle();
+    assert.equal(mark.clicks(), 1, path);
+    assert.equal(env.calls.next, 0, path);
+    assert.equal((await env.controller.handleMessage({type: 'next'})).reason, 'navigation-in-progress');
+    mark.confirm();
+    await tickCompletionPoll(env);
+    assert.equal((await pending).ok, true);
+    assert.equal(env.calls.next, 1, path);
+    env.controller.destroy();
+  }
+});
+
+test('already manually completed activities never click the undo control', async () => {
+  const env = await setup('/mod/page/view.php?id=1');
+  const mark = manualCompletionControl(env, {completed: true});
   await env.controller.handleMessage({type: 'next'});
-  assert.equal(env.calls.verify, 1);
+  assert.equal(mark.clicks(), 0);
+  assert.equal(env.calls.next, 1);
+  env.controller.destroy();
+});
+
+test('automatic activity navigation marks completion only after the configured delay', async () => {
+  const env = await setup('/mod/forum/view.php?id=1', {autoNextLesson: true});
+  env.setForumTask(false);
+  const mark = manualCompletionControl(env, {confirmOnClick: true});
+  await env.controller.refreshSettings();
+  assert.equal(mark.clicks(), 0);
+  [...env.timers.values()].find(timer => timer.ms === 5000).callback();
+  await settle();
+  assert.equal(mark.clicks(), 1);
+  await settle();
+  assert.equal(env.calls.next, 1);
+  env.controller.destroy();
+});
+
+test('disabling auto-next while Moodle confirms completion keeps the activity open', async () => {
+  const env = await setup('/mod/page/view.php?id=1', {autoNextLesson: true});
+  const mark = manualCompletionControl(env);
+  [...env.timers.values()].find(timer => timer.ms === 5000).callback();
+  await settle();
+  assert.equal(mark.clicks(), 1);
+  env.settings.autoNextLesson = false;
+  mark.confirm();
+  await tickCompletionPoll(env);
+  assert.equal(env.calls.next, 0);
+  env.controller.destroy();
+});
+
+test('manual completion timeout keeps the activity open and allows a retry', async () => {
+  const env = await setup('/mod/page/view.php?id=1');
+  const mark = manualCompletionControl(env);
+  const pending = env.controller.handleMessage({type: 'next'});
+  await settle();
+  for (let i = 0; i < 40; i++) await tickCompletionPoll(env);
+  assert.equal((await pending).reason, 'manual-completion-pending');
+  assert.equal(env.calls.next, 0);
+  assert.equal(env.calls.verify, 0);
+  mark.confirm();
+  assert.equal((await env.controller.handleMessage({type: 'next'})).ok, true);
+  assert.equal(mark.clicks(), 1);
+  env.controller.destroy();
+});
+
+test('power off while waiting for manual completion cancels Next', async () => {
+  const env = await setup('/mod/page/view.php?id=1');
+  const mark = manualCompletionControl(env);
+  const pending = env.controller.handleMessage({type: 'next'});
+  await settle();
+  env.controller.setEnabled(false);
+  mark.confirm();
+  await tickCompletionPoll(env);
+  assert.equal((await pending).ok, false);
+  assert.equal(env.calls.next, 0);
   env.controller.destroy();
 });
 

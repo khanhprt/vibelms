@@ -20,11 +20,24 @@ const FORUM_REPLY_COMPLETE_PREFIX =
 const PENDING_REPLY_DISCUSSION_KEY =
   'vernal_pending_reply_discussion';
 
-const submittingReplies = new Set();
+// Discussion đang chờ Moodle điều hướng xong sau khi bấm Gửi. Giữ cờ này để
+// controller không báo "đã xong" và bấm Next khi bài viết còn chưa được ghi.
+// Cờ tự hết hạn: nếu Moodle không điều hướng (lỗi kiểm tra, chặn click) thì
+// discussion không được đánh dấu vĩnh viễn là chưa hoàn thành.
+const submittingReplies = new Map();
+const SUBMITTING_REPLY_TTL_MS = 30_000;
 const ANNOUNCEMENT_FORUM_PREFIX = 'vernal_forum_announcement_';
 // Chỉ sống trong document hiện tại. sessionStorage "running" có thể còn lại sau
 // navigation/reload, trong khi tác vụ cũ đã bị browser hủy cùng document đó.
 const activeForumCreates = new Set();
+
+function isReplySubmitting(discussionId) {
+  const startedAt = submittingReplies.get(discussionId);
+  if (startedAt === undefined) return false;
+  if (Date.now() - startedAt < SUBMITTING_REPLY_TTL_MS) return true;
+  submittingReplies.delete(discussionId);
+  return false;
+}
 
 function currentForumId() {
   const url = new URL(location.href);
@@ -70,15 +83,36 @@ export function forumRequiresTask() {
 export async function isCurrentForumCompleted() {
   if (!location.pathname.startsWith('/mod/forum/discuss.php')) return false;
   const discussionId = getDiscussionId();
-  if (submittingReplies.has(discussionId)) return false;
+  if (isReplySubmitting(discussionId)) return false;
   const completed = await isForumReplyCompleted(discussionId);
-  return completed && !submittingReplies.has(discussionId);
+  return completed && !isReplySubmitting(discussionId);
 }
 
 const clean = (value) =>
   (value || '')
     .replace(/\s+/g, ' ')
     .trim();
+
+// Nhãn nút đăng bài khác nhau giữa các theme Moodle. Trước đây mỗi nơi tự liệt
+// kê nhãn và danh sách đã lệch nhau — nhánh tự tạo chủ đề thiếu "gửi bài viết lên
+// diễn đàn" nên không tìm thấy nút mà nhánh phúc đáp vẫn tìm được.
+const FORUM_SUBMIT_LABELS = [
+  'gửi bài viết lên diễn đàn',
+  'gửi bài lên diễn đàn',
+  'đăng bài lên diễn đàn',
+  'post to forum',
+  'post to the forum',
+];
+
+const isForumSubmitControl = (element) =>
+  FORUM_SUBMIT_LABELS.some((label) =>
+    clean(
+      element.textContent ||
+      element.value ||
+      element.title ||
+      ''
+    ).toLowerCase().includes(label)
+  );
 
 function extractDraft(response) {
   const content =
@@ -131,10 +165,6 @@ function parseDraft(response) {
   if (response?.error) throw new Error(response.error);
   const content = extractDraft(response);
 
-  console.group('===== FORUM LLM RESPONSE =====');
-  console.log('FULL RESPONSE:', response);
-  console.log('CONTENT:', content);
-  console.groupEnd();
 
   if (!content || !content.trim()) {
     throw new Error(
@@ -288,21 +318,6 @@ async function getForumSectionContext() {
   }
 }
 
-function saveForumContext(context) {
-  try {
-    console.log(
-      'Đã lưu Forum context:',
-      context
-    );
-  } catch (error) {
-    console.warn(
-      'Không lưu được Forum context:',
-      error
-    );
-  }
-}
-
-
 async function collectForumContext() {
   const learningContext = getLearningContext();
   const sectionContext = await getForumSectionContext();
@@ -330,10 +345,6 @@ async function applyPendingForumDraft() {
     return false;
   }
 
-  console.log(
-    '[FORUM POST] Có pending reply draft:',
-    draft
-  );
 
   const subject =
     document.querySelector(
@@ -346,9 +357,6 @@ async function applyPendingForumDraft() {
     );
 
   if (!message) {
-    console.log(
-      '[FORUM POST] Chưa tìm thấy message textarea.'
-    );
 
     return false;
   }
@@ -365,9 +373,6 @@ async function applyPendingForumDraft() {
     draft
   );
 
-  console.log(
-    '[FORUM POST] Đã điền pending draft.'
-  );
 
   await new Promise(resolve =>
     setTimeout(resolve, 700)
@@ -402,22 +407,7 @@ async function applyPendingForumDraft() {
     ) ||
     [...document.querySelectorAll(
       'button, input[type="submit"]'
-    )].find((element) => {
-      const text = clean(
-        element.textContent ||
-        element.value ||
-        element.title ||
-        ''
-      );
-
-      return (
-        /gửi bài viết lên diễn đàn/i.test(text) ||
-        /gửi bài lên diễn đàn/i.test(text) ||
-        /đăng bài lên diễn đàn/i.test(text) ||
-        /post to forum/i.test(text) ||
-        /post to the forum/i.test(text)
-      );
-    });
+    )].find(isForumSubmitControl);
 
   if (!submitButton) {
     throw new Error(
@@ -447,10 +437,6 @@ async function applyPendingForumDraft() {
       discussionId
     );
 
-    console.log(
-      '[FORUM POST] Forum COMPLETED:',
-      discussionId
-    );
   }
 
   // Draft không còn cần nữa
@@ -463,9 +449,6 @@ async function applyPendingForumDraft() {
     PENDING_REPLY_DISCUSSION_KEY
   );
 
-  console.log(
-    '[FORUM POST] Click Gửi Bài Viết Lên Diễn Đàn...'
-  );
 
   if (isAnnouncementForum()) return false;
   submitButton.click();
@@ -600,7 +583,7 @@ async function markForumReplyCompleted(discussionId) {
   if (!discussionId) return;
 
   // The current document is still submitting; consume completion after navigation.
-  submittingReplies.add(discussionId);
+  submittingReplies.set(discussionId, Date.now());
 
   const key =
     forumReplyCompleteKey(discussionId);
@@ -609,10 +592,6 @@ async function markForumReplyCompleted(discussionId) {
     [key]: true
   });
 
-  console.log(
-    '[FORUM] ĐÃ HOÀN THÀNH TOÀN BỘ FORUM:',
-    discussionId
-  );
 }
 
 async function mountDiscussionReplyHelper() {
@@ -635,10 +614,6 @@ async function mountDiscussionReplyHelper() {
       discussionId
     )
   ) {
-    console.log(
-      '[FORUM REPLY] Forum đã hoàn thành:',
-      discussionId
-    );
 
     // Sau này gọi chuyển activity tiếp theo tại đây.
     //
@@ -654,9 +629,6 @@ async function mountDiscussionReplyHelper() {
     sessionStorage.getItem(replyRunKey) ===
     'running'
   ) {
-    console.log(
-      '[FORUM REPLY] Đang xử lý, bỏ qua.'
-    );
 
     return;
   }
@@ -667,7 +639,6 @@ async function mountDiscussionReplyHelper() {
   );
 
   try {
-    console.log('[FORUM REPLY] Bắt đầu tự động soạn phản hồi...');
     logActivity('info', 'Bắt đầu soạn phản hồi forum bằng AI');
 
     // ================================
@@ -682,10 +653,6 @@ async function mountDiscussionReplyHelper() {
       );
     }
 
-    console.log(
-      '[FORUM REPLY] Nội dung discussion:',
-      question
-    );
 
     // ================================
     // 2. TÌM NÚT PHÚC ĐÁP
@@ -699,10 +666,6 @@ async function mountDiscussionReplyHelper() {
       );
     }
 
-    console.log(
-      '[FORUM REPLY] Đã tìm thấy nút Phúc đáp:',
-      reply
-    );
 
     // ================================
     // 3. LẤY CONTEXT
@@ -717,9 +680,6 @@ async function mountDiscussionReplyHelper() {
     // 4. GỌI AI SOẠN PHẢN HỒI
     // ================================
 
-    console.log(
-      '[FORUM REPLY] Đang gọi AI tạo phản hồi...'
-    );
 
     if (isAnnouncementForum()) return;
     const draft =
@@ -733,10 +693,6 @@ async function mountDiscussionReplyHelper() {
       }, { parse: parseDraft, shouldContinue: () => !isAnnouncementForum() });
     if (!draft) return;
 
-    console.log(
-      '[FORUM REPLY] Draft:',
-      draft
-    );
 
     // Lưu draft đề phòng reply.click() chuyển sang post.php
     await browser.storage.local.set({
@@ -747,19 +703,12 @@ async function mountDiscussionReplyHelper() {
     // 5. TỰ CLICK PHÚC ĐÁP
     // ================================
 
-    console.log(
-      '[FORUM REPLY] Click nút Phúc đáp...'
-    );
 
     await browser.storage.local.set({
       [PENDING_REPLY_DISCUSSION_KEY]:
         discussionId
     });
 
-    console.log(
-      '[FORUM REPLY] Lưu pending discussion:',
-      discussionId
-    );
 
     if (isAnnouncementForum()) return;
     logActivity('info', 'Đã chọn phúc đáp chủ đề forum');
@@ -776,17 +725,10 @@ async function mountDiscussionReplyHelper() {
     } catch {
       // Nếu Moodle navigate sang /post.php thì document hiện tại
       // có thể bị unload; applyPendingForumDraft() sẽ xử lý ở trang mới.
-      console.log(
-        '[FORUM REPLY] Có thể Moodle đang chuyển sang post.php.'
-      );
 
       return;
     }
 
-    console.log(
-      '[FORUM REPLY] Đã mở form Phúc đáp:',
-      form
-    );
 
     // ================================
     // 7. TỰ ĐIỀN PHẢN HỒI
@@ -803,9 +745,6 @@ async function mountDiscussionReplyHelper() {
       'vernalForumDraft'
     );
 
-    console.log(
-      '[FORUM REPLY] Đã điền nội dung phản hồi.'
-    );
 
     // Cho TinyMCE đồng bộ
     await new Promise(resolve =>
@@ -823,7 +762,6 @@ async function mountDiscussionReplyHelper() {
     // Chờ Moodle render button hoàn chỉnh
     await new Promise(resolve => setTimeout(resolve, 500));
 
-    console.log('[FORUM REPLY] Bắt đầu tìm nút Gửi Bài Viết Lên Diễn Đàn...');
 
     // ==================================================
     // ƯU TIÊN TÌM ĐÚNG BUTTON THEO TEXT
@@ -835,38 +773,8 @@ async function mountDiscussionReplyHelper() {
       )
     ];
 
-    console.log(
-      '[FORUM REPLY] Các button tìm thấy:',
-      allSubmitButtons.map(element => ({
-        tag: element.tagName,
-        text: clean(
-          element.textContent ||
-          element.value ||
-          element.title ||
-          ''
-        ),
-        type: element.type,
-        name: element.name,
-        id: element.id
-      }))
-    );
 
-    const submitButton = allSubmitButtons.find(element => {
-      const text = clean(
-        element.textContent ||
-        element.value ||
-        element.title ||
-        ''
-      ).toLowerCase();
-
-      return (
-        text.includes('gửi bài viết lên diễn đàn') ||
-        text.includes('gửi bài lên diễn đàn') ||
-        text.includes('đăng bài lên diễn đàn') ||
-        text.includes('post to forum') ||
-        text.includes('post to the forum')
-      );
-    });
+    const submitButton = allSubmitButtons.find(isForumSubmitControl);
 
     if (!submitButton) {
       throw new Error(
@@ -874,10 +782,6 @@ async function mountDiscussionReplyHelper() {
       );
     }
 
-    console.log(
-      '[FORUM REPLY] ĐÃ TÌM THẤY BUTTON:',
-      submitButton
-    );
 
     // ==================================================
     // ĐÁNH DẤU ĐÃ XỬ LÝ
@@ -892,9 +796,6 @@ async function mountDiscussionReplyHelper() {
     // CLICK BUTTON
     // ==================================================
 
-    console.log(
-      '[FORUM REPLY] CLICK Gửi Bài Viết Lên Diễn Đàn'
-    );
 
     submitButton.scrollIntoView({
       behavior: 'instant',
@@ -916,27 +817,14 @@ async function mountDiscussionReplyHelper() {
       PENDING_REPLY_DISCUSSION_KEY
     );
 
-    sessionStorage.removeItem(
-      replyRunKey
-    );
-
-    console.log(
-      '[FORUM REPLY] COMPLETED = true'
-    );
 
 
     if (isAnnouncementForum()) return;
     logActivity('info', 'Đang gửi phản hồi forum lên diễn đàn');
     submitButton.click();
 
-    console.log(
-      '[FORUM REPLY] Đã gọi submitButton.click()'
-    );
 
   } catch (error) {
-    sessionStorage.removeItem(
-      replyRunKey
-    );
     logActivity('error', 'Tự phúc đáp forum thất bại', error.message || String(error));
     await recordLessonFailure(error.message || String(error), {stage: 'forum-reply'});
 
@@ -944,6 +832,15 @@ async function mountDiscussionReplyHelper() {
       '[FORUM REPLY] ERROR:',
       error
     );
+  } finally {
+    // Luôn nhả cờ "đang chạy". Nếu chỉ xóa ở nhánh thành công thì những lần
+    // return sớm (diễn đàn thông báo, không có bản nháp) sẽ để lại
+    // sessionStorage = 'running' và discussion đó bị bỏ qua vĩnh viễn.
+    try {
+      sessionStorage.removeItem(replyRunKey);
+    } catch (storageError) {
+      console.warn('[FORUM REPLY] Không xoá được cờ đang chạy:', storageError);
+    }
   }
 }
 
@@ -976,7 +873,6 @@ async function autoCreateForumDiscussion() {
   // Không cho MutationObserver gọi lại LLM nhiều lần
   if (sessionStorage.getItem(runKey) === 'running') {
     if (activeForumCreates.has(runKey)) {
-      console.log('Forum auto-create đang chạy, bỏ qua.');
       return true;
     }
     sessionStorage.removeItem(runKey);
@@ -984,7 +880,6 @@ async function autoCreateForumDiscussion() {
   }
 
   if (sessionStorage.getItem(runKey) === 'done') {
-    console.log('Forum này đã xử lý xong trong session hiện tại.');
     return true;
   }
 
@@ -996,7 +891,6 @@ async function autoCreateForumDiscussion() {
   activeForumCreates.add(runKey);
 
   try {
-    console.log('Phát hiện trang Forum. Bắt đầu tự tạo chủ đề...');
     logActivity('info', 'Bắt đầu tự tạo chủ đề forum bằng AI');
 
     // ================================
@@ -1010,14 +904,12 @@ async function autoCreateForumDiscussion() {
     // ================================
 
     if (!addForm?.classList.contains('show')) {
-      console.log('Đang mở form tạo chủ đề...');
       addTopicButton.click();
     }
 
     // Chờ Moodle render form
     const form = await waitForDiscussionForm();
 
-    console.log('Đã mở form tạo chủ đề.');
 
     // ================================
     // 3. ĐỌC CONTEXT
@@ -1025,13 +917,6 @@ async function autoCreateForumDiscussion() {
 
     if (isAnnouncementForum()) return false;
     const forumContext = await collectForumContext();
-
-    saveForumContext(forumContext);
-
-    console.log(
-      'Đang gửi context Forum sang LLM:',
-      forumContext
-    );
 
     // ================================
     // 4. GỌI LLM
@@ -1044,7 +929,6 @@ async function autoCreateForumDiscussion() {
     }, { parse: parseDraft, shouldContinue: () => !isAnnouncementForum() });
     if (!draft) return false;
 
-    console.log('Forum draft:', draft);
 
     // ================================
     // 5. TỰ ĐIỀN TITLE + CONTENT
@@ -1052,7 +936,6 @@ async function autoCreateForumDiscussion() {
 
     await fillDiscussionForm(form, draft);
 
-    console.log('Đã điền xong nội dung Forum.');
 
     // Đợi UI/TinyMCE đồng bộ dữ liệu một chút
     await new Promise((resolve) =>
@@ -1082,18 +965,7 @@ async function autoCreateForumDiscussion() {
         'button[type="submit"]'
       ) ||
       [...document.querySelectorAll('button, input[type="submit"]')].find(
-        (element) => {
-          const text = clean(
-            element.textContent ||
-            element.value ||
-            element.title ||
-            ''
-          );
-
-          return /đăng bài lên diễn đàn|post to forum|post to the forum/i.test(
-            text
-          );
-        }
+        isForumSubmitControl
       );
 
     if (!submitButton) {
@@ -1102,10 +974,6 @@ async function autoCreateForumDiscussion() {
       );
     }
 
-    console.log(
-      'Đã tìm thấy nút đăng bài:',
-      submitButton
-    );
 
     // ================================
     // 7. ĐÁNH DẤU ĐỂ SAU KHI SUBMIT
@@ -1120,7 +988,6 @@ async function autoCreateForumDiscussion() {
     // Đánh dấu hoàn thành trước khi navigation
     sessionStorage.setItem(runKey, 'done');
 
-    console.log('Đang tự động đăng bài lên diễn đàn...');
 
     // ================================
     // 8. CLICK ĐĂNG BÀI

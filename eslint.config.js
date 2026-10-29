@@ -2,7 +2,8 @@ import js from '@eslint/js';
 import globals from 'globals';
 
 export default [
-  { ignores: ['.output/**', '.wxt/**', 'node_modules/**'] },
+  // Artefact WXT đã bundle thư viện bên thứ ba; chỉ lint mã nguồn dự án.
+  { ignores: ['.output/**', '.release/**', '.wxt/**', 'node_modules/**'] },
   js.configs.recommended,
   {
     files: ['**/*.{js,jsx}'],

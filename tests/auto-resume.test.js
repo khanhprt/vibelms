@@ -108,12 +108,12 @@ test('partially loaded course cards retain the flow until links and progress arr
   assert.deepEqual(env.navigations, [`${origin}/course/view.php?id=1`]);
 });
 
-test('missing progress keeps the pending flow instead of declaring all courses finished', () => {
+test('missing progress falls back to the first available course instead of waiting forever', () => {
   const env = setup([card(1, null)]);
   env.context.resumeLowestProgressCourse({startIfIdle: true});
   env.runTimer();
-  assert.equal(env.storage.get(phaseKey), 'courses');
-  assert.equal(env.navigations.length, 0);
+  assert.equal(env.storage.get(phaseKey), 'activity');
+  assert.deepEqual(env.navigations, [`${origin}/course/view.php?id=1`]);
 });
 
 test('end of course returns directly and skips it even if LMS progress is below 100%', () => {
@@ -250,7 +250,7 @@ test('course snapshots incomplete quiz/forum but still starts from the first act
   env.runTimer();
   assert.deepEqual(env.navigations, [first.href]);
   assert.deepEqual(JSON.parse(env.storage.get('vernal:quiz-forum-completion-snapshot')), {
-    courseId: '21357', foundCompletionData: true, incompleteIds: ['2', '3'],
+    courseId: '21357', foundCompletionData: true, incompleteIds: ['2', '3'], lastActivityId: '3',
   });
 });
 

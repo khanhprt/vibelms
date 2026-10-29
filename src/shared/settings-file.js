@@ -26,7 +26,7 @@ function normalizeDomains(value) {
 }
 
 // Chấp nhận cả hai dạng: bọc trong { settings: {...} } hoặc phẳng {...}.
-export function parseSettingsJson(text) {
+function parseSettingsJson(text) {
   let raw;
   try {
     raw = JSON.parse(text);

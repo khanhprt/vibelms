@@ -16,7 +16,7 @@ function clampSeconds(value, { fallback, min, max }) {
   return Math.min(Math.max(safe, min), max);
 }
 
-export function clickDelayMs(value) {
+function clickDelayMs(value) {
   return (
     clampSeconds(value, {
       fallback: DEFAULT_SETTINGS.clickDelaySeconds,

@@ -1,6 +1,5 @@
 import { settingsStore } from '../shared/settings-store.js';
 
-const VILAO_CHAT_COMPLETIONS_URL = 'https://api.vilao.ai/v1/chat/completions';
 const FORUM_JSON_RESPONSE_FORMAT = { type: 'json_object' };
 
 function withNoThinkingPrompt(messages) {
@@ -37,14 +36,14 @@ function createFallbackRequest(body) {
   return fallbackBody;
 }
 
-async function postChatCompletion({ apiKey, body, signal }) {
+async function postChatCompletion({ apiKey, endpoint, body, signal }) {
   const headers = {
     'Content-Type': 'application/json',
     ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
   };
 
   const post = (requestBody) =>
-    fetch(VILAO_CHAT_COMPLETIONS_URL, {
+    fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(requestBody),
@@ -103,13 +102,13 @@ function assertHasContent(payload) {
 
 async function getAuthedSettings() {
   const settings = await settingsStore.get();
-  const { llmApiKey, llmModel } = settings;
+  const { llmApiKey, llmEndpoint, llmModel } = settings;
 
   if (!llmApiKey) {
     throw new Error('Hãy nhập API Auth trong Cài đặt.');
   }
 
-  return { llmApiKey, llmModel };
+  return { llmApiKey, llmEndpoint, llmModel };
 }
 
 /**
@@ -122,10 +121,11 @@ export async function generateDiscussionDraft({
   topic,
   context,
 }, { signal } = {}) {
-  const { llmApiKey, llmModel } = await getAuthedSettings();
+  const { llmApiKey, llmEndpoint, llmModel } = await getAuthedSettings();
 
   const response = await postChatCompletion({
     apiKey: llmApiKey,
+    endpoint: llmEndpoint,
     signal,
     body: createForumJsonRequest({
       model: llmModel,
@@ -157,10 +157,11 @@ export async function generateForumReply({
   chapterName,
   question,
 }, { signal } = {}) {
-  const { llmApiKey, llmModel } = await getAuthedSettings();
+  const { llmApiKey, llmEndpoint, llmModel } = await getAuthedSettings();
 
   const response = await postChatCompletion({
     apiKey: llmApiKey,
+    endpoint: llmEndpoint,
     signal,
     body: createForumJsonRequest({
       model: llmModel,

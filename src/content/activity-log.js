@@ -3,6 +3,7 @@
 // MutationObserver của learning-controller không nhìn thấy thay đổi bên trong
 // (tránh vòng lặp quan sát do panel tự cập nhật mỗi giây).
 import { settingsStore } from '../shared/settings-store.js';
+import { MESSAGE } from '../shared/constants.js';
 
 const HOST_ID = 'vernal-activity-log';
 // sessionStorage theo tab: log sống sót qua các lần chuyển trang cùng LMS mà không
@@ -163,6 +164,17 @@ let renderedCount = 0;
 let pinned = true;
 let heartbeatTimer = null;
 let status = { enabled: true, supported: true, provider: '', path: '' };
+let persistentWrite = Promise.resolve();
+
+function persistDebugEntry(entry) {
+  // browser.storage.local sống qua reload/tab restart. Serialize request để không
+  // mất log khi nhiều bước tự động ghi cùng lúc; thất bại ghi log không được phép
+  // làm hỏng luồng học.
+  persistentWrite = persistentWrite.then(() => browser.runtime.sendMessage({
+    type: MESSAGE.DEBUG_LOG_APPEND,
+    entry: { ...entry, url: location.href },
+  })).catch(() => {});
+}
 
 function readStore() {
   if (storeReady) return;
@@ -293,14 +305,16 @@ function ensurePanel() {
 
 export function logActivity(level, message, detail) {
   readStore();
-  entries.push({
+  const entry = {
     ts: Date.now(),
     level: ['info', 'success', 'warn', 'error'].includes(level) ? level : 'info',
     message: String(message ?? '').slice(0, 300),
     detail: detail ? String(detail).slice(0, 300) : '',
-  });
+  };
+  entries.push(entry);
   if (entries.length > MAX_ENTRIES) entries = entries.slice(-MAX_ENTRIES);
   writeStore();
+  persistDebugEntry(entry);
   if (refs) renderLog();
 }
 

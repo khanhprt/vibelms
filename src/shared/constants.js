@@ -8,9 +8,10 @@ export const MESSAGE = Object.freeze({
   LOGIN_WITH_SAVED_CREDENTIALS: 'LOGIN_WITH_SAVED_CREDENTIALS',
   REFRESH_COURSE_PANEL: 'REFRESH_COURSE_PANEL',
   START_AUTO_RESUME: 'START_AUTO_RESUME',
+  FETCH_QUIZ_IMAGE: 'FETCH_QUIZ_IMAGE',
+  DEBUG_LOG_APPEND: 'DEBUG_LOG_APPEND',
 });
 
-export const QUIZ_PATHS = Object.freeze(['/mod/quiz/']);
 // Bộ đệm câu hỏi nằm trong storage.local (theo extension, không theo tab) để sống sót qua
 // các lần chuyển trang của Moodle. Popup/options đọc và xuất từ khoá này.
 export const QUIZ_DUMP_KEY = 'vernalQuizDump';
