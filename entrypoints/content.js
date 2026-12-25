@@ -72,7 +72,7 @@ export default defineContentScript({
         }
       }
       if ('forumHelperEnabled' in changes) controller.refreshForumHelper();
-      if (['nextLessonDelaySeconds', 'autoNextLesson', 'autoPlayVideo'].some(key => key in changes))
+      if (['nextLessonDelaySeconds', 'documentViewSeconds', 'autoNextLesson', 'autoPlayVideo'].some(key => key in changes))
         controller.refreshSettings();
     };
     browser.storage.onChanged.addListener(onChanged);

@@ -9,9 +9,17 @@ export async function requestLlmWithRetry(message, { parse, shouldContinue = () 
       if (response == null) throw new Error('LLM không trả phản hồi từ background.');
       return parse ? parse(response) : response;
     } catch (error) {
-      console.warn(`LLM ${message.type}: lần ${attempt}/${maxAttempts} thất bại:`, error.message || String(error));
+      const detail = error?.message || String(error);
+      console.warn(`LLM ${message.type}: lần ${attempt}/${maxAttempts} thất bại:`, detail);
+      // 401/403 cannot be fixed by retrying the same credential/model.
+      if (/LLM gateway trả về (401|403)\b/i.test(detail)) {
+        const authError = new Error(`LLM bị từ chối quyền truy cập, không retry: ${detail}`);
+        authError.authFailure = true;
+        authError.retriesExhausted = true;
+        throw authError;
+      }
       if (attempt === maxAttempts)
-        throw new Error(`LLM thất bại sau ${maxAttempts} lần thử: ${error.message || String(error)}`);
+        throw new Error(`LLM thất bại sau ${maxAttempts} lần thử: ${detail}`);
       await new Promise(resolve => setTimeout(resolve, 700 * attempt));
     }
   }

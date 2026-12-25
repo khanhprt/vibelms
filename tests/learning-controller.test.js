@@ -155,7 +155,7 @@ test('a completed non-forum activity without Next does not finish when the cours
   env.controller.destroy();
 });
 
-test('a buttonless page reached after Next is treated as the end of its course', async () => {
+test('a buttonless forum reached after Next keeps its task instead of ending the course', async () => {
   const storage = new Map([['vernal:activity-navigation-pending', JSON.stringify({
     source: 'https://lms.pttc1.edu.vn/mod/page/view.php?id=1', startedAt: 1,
   })]]);
@@ -164,8 +164,8 @@ test('a buttonless page reached after Next is treated as the end of its course',
     providerOverrides: { findNextButton: () => null },
   });
   await settle();
-  assert.equal(env.calls.verify, 1);
-  assert.equal(env.calls.forum, 0);
+  assert.equal(env.calls.verify, 0);
+  assert.equal(env.calls.forum, 1);
   assert.equal(storage.has('vernal:activity-navigation-pending'), false);
   env.controller.destroy();
 });
@@ -328,7 +328,7 @@ test('the final PDF with only Phan Truoc ends the course exactly once after 3 se
   const provider = runInContext(`${providerSource}\npttc1Provider;`, createContext({}));
   const previous = { textContent: 'Phần Trước', getAttribute: () => null };
   const env = await setup('/mod/resource/view.php?id=52526&forceview=1', {
-    autoNextLesson: true, nextLessonDelaySeconds: 3,
+    autoNextLesson: true, nextLessonDelaySeconds: 3, documentViewSeconds: 3,
   }, { providerOverrides: { findNextButton: doc => provider.findNextButton(doc) },
     docOverrides: { querySelectorAll: () => [previous] } });
   const timer = [...env.timers.values()].find(item => item.ms === 3000);
@@ -427,7 +427,7 @@ test('a hidden next placeholder on the final PDF reaches the real course return 
     textContent: 'Phần Tiếp Theo', getAttribute: name => name === 'href' ? '#' : null };
   const storage = new Map([['vernal:current-course-id', '42']]);
   const env = await setup('/mod/resource/view.php?id=52526&forceview=1', {
-    autoNextLesson: true, nextLessonDelaySeconds: 3,
+    autoNextLesson: true, nextLessonDelaySeconds: 3, documentViewSeconds: 3,
   }, { storage, realResume: true, providerOverrides: { findNextButton: doc => provider.findNextButton(doc) },
     docOverrides: { querySelectorAll: () => [placeholder] } });
   [...env.timers.values()].find(item => item.ms === 3000).callback();
@@ -584,11 +584,28 @@ test('power off while waiting for manual completion cancels Next', async () => {
   env.controller.destroy();
 });
 
+test('slides use their own viewing time and cancel navigation when disabled', async () => {
+  for (const seconds of [undefined, 90]) {
+    const env = await setup('/mod/resource/view.php?id=52437', {
+      autoNextLesson: true, nextLessonDelaySeconds: 1, documentViewSeconds: seconds,
+    });
+    assert.equal(env.calls.next, 0);
+    assert.equal([...env.timers.values()].some(item => item.ms === 1000), false);
+    const timer = [...env.timers.values()].find(item => item.ms === (seconds ?? 30) * 1000);
+    assert.ok(timer);
+    env.controller.setEnabled(false);
+    timer.callback();
+    await settle();
+    assert.equal(env.calls.next, 0);
+    env.controller.destroy();
+  }
+});
+
 test('folder and other passive module pages advance after the configured delay', async () => {
   for (const module of ['folder', 'resource', 'page', 'url', 'book']) {
     for (const seconds of [3, 5]) {
       const env = await setup(`/mod/${module}/view.php?id=1&forceview=1`, {
-        autoNextLesson: true, nextLessonDelaySeconds: seconds,
+        autoNextLesson: true, nextLessonDelaySeconds: seconds, documentViewSeconds: seconds,
       });
       assert.equal(env.calls.next, 0);
       const timer = [...env.timers.values()].find(item => item.ms === seconds * 1000);
@@ -603,7 +620,7 @@ test('folder and other passive module pages advance after the configured delay',
 
 test('assignment follows the sequential course flow', async () => {
   const env = await setup('/mod/assign/view.php?id=1&forceview=1', {
-    autoNextLesson: true, nextLessonDelaySeconds: 3,
+    autoNextLesson: true, nextLessonDelaySeconds: 3, documentViewSeconds: 3,
   });
   const timer = [...env.timers.values()].find(item => item.ms === 3000);
   assert.ok(timer);
@@ -619,7 +636,7 @@ test('folder follows Phan Tiep Theo outside the standard navigation wrapper afte
     const previous = { textContent: 'Hoạt Động Trước', getAttribute: () => null };
     const next = { textContent: label, isConnected: true, getAttribute: () => null, click: () => clicks++ };
     const env = await setup('/mod/folder/view.php?id=50535&forceview=1', {
-      autoNextLesson: true, nextLessonDelaySeconds: 3,
+      autoNextLesson: true, nextLessonDelaySeconds: 3, documentViewSeconds: 3,
     }, {
       providerOverrides: { findNextButton: doc => provider.findNextButton(doc) },
       docOverrides: { querySelectorAll: selector => selector === 'a, button' ? [previous, next] : [] },
@@ -666,7 +683,7 @@ test('disabling auto-next cancels the pending folder timer', async () => {
 
 test('folder navigation without autoplay does not depend on video detection', async () => {
   const env = await setup('/mod/folder/view.php?id=50535&forceview=1', {
-    autoNextLesson: true, nextLessonDelaySeconds: 3,
+    autoNextLesson: true, nextLessonDelaySeconds: 3, documentViewSeconds: 3,
   }, { providerOverrides: { findVideo: () => assert.fail('document navigation should not scan video') } });
   const timer = [...env.timers.values()].find(item => item.ms === 3000);
   assert.ok(timer);

@@ -26,6 +26,16 @@ function setup(responses) {
 
 const valid = { choices: [{ message: { content: '{"title":"Reply","content":"Answer"}' } }] };
 
+test('forum request matches the verified gateway payload shape', async () => {
+  const env = setup([{ payload: valid }]);
+  await env.context.generateForumReply({ question: 'Group work?' });
+  const body = env.requests[0].body;
+  assert.equal(body.temperature, undefined);
+  assert.equal(body.messages[0].content.startsWith('/no_think'), false);
+  assert.equal(body.model, 'test-model');
+  assert.equal(body.max_tokens, 800);
+});
+
 test('compatibility fallback removes all optional thinking and JSON parameters', async () => {
   const env = setup([{ status: 422 }, { payload: valid }]);
   await env.context.generateForumReply({ question: 'Group work?' });

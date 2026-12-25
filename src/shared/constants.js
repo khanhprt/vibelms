@@ -35,6 +35,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   autoNextLesson: true,
   forumHelperEnabled: true,
   nextLessonDelaySeconds: 5,
+  documentViewSeconds: 30,
   clickDelaySeconds: 1,
   autoPlayVideo: false,
   autoStartQuiz: true,

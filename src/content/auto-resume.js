@@ -167,15 +167,8 @@ function courseActivities() {
   )].filter(isUsableActivityLink);
 }
 
-function isDownloadResource(link) {
-  try {
-    return new URL(link.href, location.href).pathname.startsWith('/mod/resource/');
-  } catch {
-    return false;
-  }
-}
-
 function snapshotQuizAndForumCompletion(courseId) {
+  const completedIds = [];
   const incompleteIds = [];
   const incompleteActivities = [];
   let foundCompletionData = false;
@@ -192,6 +185,8 @@ function snapshotQuizAndForumCompletion(courseId) {
     const module = activityUrl.pathname.match(/^\/mod\/([^/]+)\//)?.[1];
     if (module !== 'quiz' && module !== 'forum') continue;
     foundCompletionData = true;
+    if (['1', '2'].includes(completion.getAttribute('data-value')) && activityId)
+      completedIds.push(activityId);
     if (completion.getAttribute('data-value') === '0') {
       const cmid = activityId;
       if (!cmid) continue;
@@ -206,6 +201,7 @@ function snapshotQuizAndForumCompletion(courseId) {
   const snapshot = {
     courseId,
     foundCompletionData,
+    completedIds,
     incompleteIds: incompleteIds.filter(Boolean),
     lastActivityId,
   };
@@ -231,7 +227,7 @@ export function wasQuizOrForumInitiallyCompleted() {
     const courseId = completedCourseId();
     return (module === 'quiz' || module === 'forum') && Boolean(cmid) &&
       snapshot?.foundCompletionData && snapshot.courseId === courseId &&
-      !snapshot.incompleteIds.includes(cmid);
+      Array.isArray(snapshot.completedIds) && snapshot.completedIds.includes(cmid);
   } catch {
     return false;
   }
@@ -371,24 +367,16 @@ export function resumeLowestProgressCourse({ startIfIdle = false } = {}) {
 
   if ((phase === 'activity' || phase === 'video') && location.pathname === '/course/view.php') {
     const courseId = new URL(location.href).searchParams.get('id');
-    const snapshot = courseId ? snapshotQuizAndForumCompletion(courseId) : null;
+    if (courseId) snapshotQuizAndForumCompletion(courseId);
     const activities = courseActivities();
-    // Resource dạng file có thể mở hộp tải xuống native của Chrome, nơi content
-    // script không thể đóng. Chỉ đi vào activity có thể học được; nếu resource là
-    // activity cuối cùng trong snapshot thì kết thúc course luôn.
-    const activity = activities.find(link => !isDownloadResource(link));
+    const activity = activities[0];
     if (activity?.href) {
       stopAutoResume();
       logActivity('info', 'Bắt đầu course theo thứ tự activity', new URL(activity.href).pathname);
-      navigateAfterDelay(activity.href);
-      return true;
-    }
-    const finalResource = activities.find(link =>
-      isDownloadResource(link) && new URL(link.href, location.href).searchParams.get('id') === snapshot?.lastActivityId,
-    );
-    if (finalResource) {
-      logActivity('info', 'Bỏ qua resource tải file ở cuối course', new URL(finalResource.href, location.href).pathname);
-      finishCourseAndResume({ resume: true });
+      const url = new URL(activity.href, location.href);
+      // Open the Moodle resource page rather than immediately downloading the file.
+      if (url.pathname === '/mod/resource/view.php') url.searchParams.set('forceview', '1');
+      navigateAfterDelay(url.href);
       return true;
     }
   }

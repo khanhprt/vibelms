@@ -153,7 +153,22 @@ function Options() {
                   }
                 />
                 <p className="mt-2 text-xs text-slate-400">
-                  Thời gian chờ trên trang activity trước khi bấm “Hoạt động tiếp theo”.
+                  Thời gian chờ trên trang activity trước khi bấm “Hoạt động tiếp theo”. Slide/PDF dùng thời gian xem tài liệu bên dưới.
+                </p>
+              </div>
+              <div className="mt-3">
+                <label className="field-label">Thời gian xem slide/PDF (giây)</label>
+                <input
+                  className="ai-input"
+                  type="number"
+                  min="1"
+                  max="3600"
+                  step="1"
+                  value={form.documentViewSeconds ?? 30}
+                  onChange={(e) => update('documentViewSeconds', Math.min(3600, Math.max(1, Number(e.target.value) || 1)))}
+                />
+                <p className="mt-2 text-xs text-slate-400">
+                  Giữ trang tài liệu mở trước khi tự chuyển bài. Không tự lật trang trong trình xem PDF.
                 </p>
               </div>
             </div>

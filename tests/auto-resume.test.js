@@ -47,6 +47,22 @@ function setup(cards = []) {
   } };
 }
 
+test('quiz/forum skipping requires explicit completion for that activity in the current course', () => {
+  const env = setup();
+  env.storage.set('vernal:current-course-id', '42');
+  for (const module of ['quiz', 'forum']) {
+    env.location.href = `${origin}/mod/${module}/view.php?id=7`;
+    const baseline = {courseId: '42', foundCompletionData: true, incompleteIds: ['8']};
+    for (const snapshot of [baseline, {...baseline, completedIds: []},
+      {...baseline, completedIds: ['9']}, {...baseline, courseId: '43', completedIds: ['7']}]) {
+      env.storage.set('vernal:quiz-forum-completion-snapshot', JSON.stringify(snapshot));
+      assert.equal(env.context.wasQuizOrForumInitiallyCompleted(), false);
+    }
+    env.storage.set('vernal:quiz-forum-completion-snapshot', JSON.stringify({...baseline, completedIds: ['7']}));
+    assert.equal(env.context.wasQuizOrForumInitiallyCompleted(), true);
+  }
+});
+
 test('course selection excludes 100%, preserves real 0% and ignores missing progress', () => {
   const env = setup([card(1, 100), card(2, 20), card(3, 0), card(4, null)]);
   env.context.markAutoResumeAfterLogin();
@@ -250,8 +266,24 @@ test('course snapshots incomplete quiz/forum but still starts from the first act
   env.runTimer();
   assert.deepEqual(env.navigations, [first.href]);
   assert.deepEqual(JSON.parse(env.storage.get('vernal:quiz-forum-completion-snapshot')), {
-    courseId: '21357', foundCompletionData: true, incompleteIds: ['2', '3'], lastActivityId: '3',
+    courseId: '21357', foundCompletionData: true, completedIds: ['1'], incompleteIds: ['2', '3'], lastActivityId: '3',
   });
+});
+
+test('a course starting with a slide opens its resource view instead of skipping to video or finishing', () => {
+  for (const onlyResource of [false, true]) {
+    const env = setup();
+    env.location.pathname = '/course/view.php';
+    env.location.href = `${origin}/course/view.php?id=42`;
+    const slide = {href: `${origin}/mod/resource/view.php?id=7`, getAttribute: () => null};
+    const video = {href: `${origin}/mod/videotime/view.php?id=8`, getAttribute: () => null};
+    env.doc.querySelectorAll = selector => selector.startsWith('li.activity')
+      ? (onlyResource ? [slide] : [slide, video]).map(link => ({querySelector: () => link})) : [];
+    assert.equal(env.context.resumeLowestProgressCourse({startIfIdle: true}), true);
+    env.runTimer();
+    assert.deepEqual(env.navigations, [`${slide.href}&forceview=1`]);
+    assert.equal(env.storage.has('vernal_completed_course_42'), false);
+  }
 });
 
 test('course section startup waits for asynchronously loaded activities and preserves their order', () => {

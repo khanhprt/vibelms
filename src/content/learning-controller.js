@@ -85,6 +85,9 @@ export function createLearningController(provider) {
       if (!pending?.source || pending.source === location.href || location.origin !== new URL(pending.source).origin)
         return false;
       sessionStorage.removeItem(ACTIVITY_NAVIGATION_KEY);
+      // Quiz/forum must finish their own task even when navigation has not rendered.
+      if (needsManualAction() && !wasQuizOrForumInitiallyCompleted()) return false;
+      if (location.pathname.startsWith('/mod/resource/')) return false;
       if (usableNextButton(provider) || document.querySelector(activityNavigationSelector)) return false;
       if (document.querySelector(manualCompletionSelector)) return false;
       logActivity('info', 'Trang đích sau Next không còn điều hướng activity — kết thúc course', location.pathname);
@@ -290,13 +293,17 @@ export function createLearningController(provider) {
     }
     const state = activityState;
     if (state.completed || state.advanced) return;
-    const waitMs = nextLessonDelayMs(settings.nextLessonDelaySeconds);
+    const isDocument = location.pathname.startsWith('/mod/resource/');
+    const documentSeconds = Number(settings.documentViewSeconds ?? 30);
+    const waitMs = isDocument
+      ? Math.min(3600, Math.max(1, Number.isFinite(documentSeconds) ? documentSeconds : 30)) * 1000
+      : nextLessonDelayMs(settings.nextLessonDelaySeconds);
     if (nextLessonSource === source && nextLessonWaitMs === waitMs) return;
     clearTimeout(nextLessonTimer);
     if (nextLessonSource !== source) nextLessonStartedAt = Date.now();
     nextLessonSource = source;
     nextLessonWaitMs = waitMs;
-    logActivity('info', `Hẹn chuyển bài sau ${Math.round(waitMs / 1000)} giây`, location.pathname);
+    logActivity('info', `${isDocument ? 'Xem tài liệu, chuyển bài' : 'Hẹn chuyển bài'} sau ${Math.round(waitMs / 1000)} giây`, location.pathname);
     nextLessonTimer = setTimeout(() => {
       nextLessonTimer = undefined;
       if (!enabled || state !== activityState || state.url !== location.href) return;

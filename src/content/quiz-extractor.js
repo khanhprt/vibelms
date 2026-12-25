@@ -74,7 +74,8 @@ function readQuestionType(node) {
 function readOptionText(input) {
   const wrap = input.closest('.option, .r0, .answer > div') || input.parentElement;
   if (input.id) {
-    const byFor = wrap?.querySelector(`label[for="${CSS.escape(input.id)}"]`);
+    const byFor = [...(wrap?.querySelectorAll('label[for]') || [])]
+      .find((label) => label.htmlFor === input.id || label.getAttribute('for') === input.id);
     if (byFor) return clean(byFor.textContent);
   }
   const label = wrap?.querySelector('label');
@@ -82,29 +83,56 @@ function readOptionText(input) {
 }
 
 function readOptions(node) {
-  return [
-    ...node.querySelectorAll(
-      '.answer input[type="radio"], .answer input[type="checkbox"]',
-    ),
-  ].map((input) => ({
-    value: input.value || '',
-    label: readOptionText(input),
-    displayLabel: clean(
-      (input.closest('.option, .r0, .answer > div') || input.parentElement)
-        ?.querySelector('.answernumber')?.textContent,
-    ),
-    selected: input.checked,
-    
-  }));
+  const inputs = [...node.querySelectorAll(
+    '.answer input[type="radio"], .answer input[type="checkbox"]',
+  )];
+  const seenValues = new Map();
+  return inputs.map((input) => {
+    // Moodle checkbox inputs frequently all have value="1". Use the input name
+    // (and only add an index when necessary) so every option is addressable.
+    const rawValue = input.value || '';
+    const baseValue = input.type === 'checkbox' && input.name
+      ? input.name
+      : rawValue;
+    const duplicate = seenValues.get(baseValue) || 0;
+    seenValues.set(baseValue, duplicate + 1);
+    const value = duplicate ? `${baseValue}:${duplicate}` : baseValue;
+    const wrap = input.closest('.option, .r0, .answer > div') || input.parentElement;
+    return {
+      value,
+      domValue: rawValue,
+      inputName: input.name || '',
+      label: readOptionText(input),
+      displayLabel: clean(wrap?.querySelector('.answernumber')?.textContent),
+      selected: input.checked,
+    };
+  });
 }
 
-
-// Công thức toán và hình ảnh nằm trong .qtext dưới dạng <img> — giữ lại src để đọc lại offline.
-function readAssets(node) {
-  const qtext = node.querySelector('.qtext');
-  return [...(qtext?.querySelectorAll('img') || [])]
-    .map((img) => ({ src: img.currentSrc || img.src || '', alt: clean(img.alt), element: img }))
+function imageAssets(container, optionValue = null) {
+  return [...(container?.querySelectorAll('img') || [])]
+    .map((img) => ({
+      src: img.currentSrc || img.src || '',
+      alt: clean(img.alt),
+      ...(optionValue === null ? {} : { optionValue }),
+      element: img,
+    }))
     .filter((asset) => asset.src);
+}
+
+// Images can be in the question stem or inside an answer option. Preserve the
+// latter's stable option identity for vision-capable solvers.
+function readAssets(node, options = readOptions(node)) {
+  const assets = imageAssets(node.querySelector('.qtext'));
+  const inputs = [...node.querySelectorAll(
+    '.answer input[type="radio"], .answer input[type="checkbox"]',
+  )];
+  inputs.forEach((input, index) => {
+    const option = options[index];
+    const wrap = input.closest('.option, .r0, .answer > div') || input.parentElement;
+    assets.push(...imageAssets(wrap, option?.value));
+  });
+  return assets;
 }
 
 // URL ảnh Moodle thường cần phiên đăng nhập hiện tại. Đọc bytes ngay trong content
@@ -120,7 +148,22 @@ async function toImageDataUrl(asset) {
 
   try {
     logActivity('info', 'Đang tải ảnh quiz để gửi Gemini', detail);
-    const response = await fetch(asset.src, { credentials: 'include' });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeout = typeof setTimeout === 'function'
+      ? setTimeout(() => controller?.abort(), 12_000)
+      : null;
+    let response;
+    try {
+      response = await fetch(asset.src, {
+        credentials: 'include',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } catch (fetchError) {
+      if (fetchError?.name === 'AbortError') throw new Error('Timeout sau 12 giây');
+      throw fetchError;
+    } finally {
+      if (timeout !== null && typeof clearTimeout === 'function') clearTimeout(timeout);
+    }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
     if (!blob.type.startsWith('image/') || blob.size > 5 * 1024 * 1024) {
@@ -206,7 +249,28 @@ async function toImageDataUrl(asset) {
 }
 
 async function prepareVisionAssets(assets) {
-  return Promise.all((assets || []).slice(0, 4).map(toImageDataUrl));
+  const sourceAssets = assets || [];
+  if (!sourceAssets.length) return [];
+  const work = Promise.all(sourceAssets.map(toImageDataUrl));
+  // Fetch timeout does not cover the service-worker/rendered-image fallback.
+  // Bound the complete asset preparation so a broken image cannot stall a quiz.
+  if (typeof setTimeout !== 'function') return work;
+  const timeoutMs = 30_000;
+  let timeoutId;
+  try {
+    return await Promise.race([
+      work,
+      new Promise((resolve) => {
+        timeoutId = setTimeout(() => {
+          console.warn('Quiz image preparation timed out:', timeoutMs);
+          logActivity('warn', 'Chuẩn bị ảnh quiz quá thời gian', `${timeoutMs / 1000} giây`);
+          resolve(sourceAssets.map((asset) => ({ src: asset.src, alt: asset.alt })));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== undefined && typeof clearTimeout === 'function') clearTimeout(timeoutId);
+  }
 }
 
 function readQuestion(node) {
@@ -231,7 +295,7 @@ function readQuestion(node) {
       node.querySelector('.qtext')?.textContent
     ),
 
-    assets: readAssets(node),
+    assets: readAssets(node, options),
     options,
 
     selectedIndexes: options
@@ -303,6 +367,8 @@ async function mergeIntoDump(meta, questions) {
 async function requestSuggestionWithRetry(question, maxRetries = 3) {
   let lastError = null;
   let attemptsUsed = 0;
+  // Fetch image assets once per question request loop, not once per retry.
+  const preparedAssets = await prepareVisionAssets(question.assets);
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     attemptsUsed = attempt;
@@ -316,12 +382,16 @@ async function requestSuggestionWithRetry(question, maxRetries = 3) {
           type: question.type,
           quizName: readQuizMeta().quizName,
           options: question.options,
-          assets: await prepareVisionAssets(question.assets),
+          assets: preparedAssets,
         },
       });
+      logSuggestionDiagnostics(
+        answer,
+        question.qno || question.name || clean(question.stem).slice(0, 60),
+      );
 
       // Có response hợp lệ thì trả ngay
-      if (answer?.value) {
+      if (answer?.values?.length || answer?.value) {
         return answer;
       }
 
@@ -340,6 +410,7 @@ async function requestSuggestionWithRetry(question, maxRetries = 3) {
         `LLM lỗi lần ${attempt}/${maxRetries}:`,
         error
       );
+      logActivity('warn', `LLM lỗi lần ${attempt}/${maxRetries}`, error?.message || String(error));
 
       // Lỗi thiết lập/quyền không thể được xử lý bằng cách gọi lại cùng request.
       // Dừng ngay để không tạo thêm log lỗi và không gửi request thừa.
@@ -366,6 +437,29 @@ async function requestSuggestionWithRetry(question, maxRetries = 3) {
   throw exhausted;
 }
 
+function logSuggestionDiagnostics(answer, label) {
+  const diagnostics = answer?.diagnostics;
+  if (!diagnostics) return;
+  const attempts = diagnostics.attempts || [];
+  for (const attempt of attempts) {
+    if (attempt?.action === 'retry-without-response-format') {
+      logActivity('warn', `LLM tương thích định dạng lần ${label}`, 'Thử lại không dùng response format');
+    }
+    if (attempt?.empty || attempt?.finishReason === 'length' || attempt?.finishReason === 'max_tokens') {
+      logActivity('warn', `LLM hết token lần ${label}`, 'Tăng ngân sách token cho lần thử tiếp theo');
+    }
+  }
+  const summary = [
+    `model=${diagnostics.model || 'unknown'}`,
+    'reasoningMode=model-default',
+    `finishReason=${diagnostics.finishReason || 'unknown'}`,
+    diagnostics.completionTokens == null ? null : `completionTokens=${diagnostics.completionTokens}`,
+    diagnostics.reasoningTokens == null ? null : `reasoningTokens=${diagnostics.reasoningTokens}`,
+    answer?.why ? `why=${answer.why}` : null,
+  ].filter(Boolean).join(' · ');
+  logActivity('info', `LLM diagnostics (${label})`, summary);
+}
+
 // Gọi AI rồi tự chọn đáp án. Không còn panel hiển thị nên chỉ trả kết quả và ghi log.
 async function askSuggestion(question) {
   const label =
@@ -375,7 +469,8 @@ async function askSuggestion(question) {
     const answer = await requestSuggestionWithRetry(question, 3);
 
     // AI không đưa ra đáp án
-    if (!answer?.value) {
+    const answerValues = answer?.values?.length ? answer.values : (answer?.value ? [answer.value] : []);
+    if (!answerValues.length) {
       await recordLessonFailure(answer?.why || 'Quiz: no answer determined', {
         stage: 'quiz-answer', question: question.stem, questionKey: question.name,
       });
@@ -395,7 +490,7 @@ async function askSuggestion(question) {
     // Tìm câu hỏi và click radio
     const clicked = await clickQuestionOptionByValue(
       question,
-      answer.value
+      answerValues
     );
 
     // Có đáp án nhưng click lỗi
@@ -413,7 +508,8 @@ async function askSuggestion(question) {
       return {
         success: false,
         reason: 'click-failed',
-        value: answer.value,
+        value: answerValues[0],
+        values: answerValues,
         label: answer.label,
       };
     }
@@ -422,7 +518,8 @@ async function askSuggestion(question) {
 
     return {
       success: true,
-      value: answer.value,
+      value: answerValues[0],
+      values: answerValues,
       label: answer.label,
     };
 
@@ -431,7 +528,8 @@ async function askSuggestion(question) {
     // (API key/tài khoản) vẫn được báo thẳng thay vì âm thầm chọn đáp án.
     if (error?.retriesExhausted && question.options?.length) {
       const option = question.options[Math.floor(Math.random() * question.options.length)];
-      const clicked = await clickQuestionOptionByValue(question, option.value);
+      const randomValues = question.type === 'multi' ? [option.value] : option.value;
+      const clicked = await clickQuestionOptionByValue(question, randomValues);
       logActivity(
         clicked ? 'warn' : 'error',
         clicked
@@ -781,41 +879,26 @@ function findQuestionNode(question) {
 
 async function clickQuestionOptionByValue(question, value) {
   const node = findQuestionNode(question);
+  if (!node) return false;
 
-  if (!node) {
-    console.warn('Không tìm thấy node câu hỏi:', question.name);
-    return false;
+  const inputs = [...node.querySelectorAll(
+    '.answer input[type="radio"], .answer input[type="checkbox"]',
+  )];
+  const options = question.options || [];
+  const values = Array.isArray(value) ? value.map(String) : [String(value)];
+  const multi = inputs.some((input) => input.type === 'checkbox');
+  const identity = (input, index) => String(options[index]?.value ?? (
+    input.type === 'checkbox' && input.name ? input.name : input.value
+  ));
+  const desired = new Set(multi ? values : values.slice(0, 1));
+  const targets = inputs.map((input, index) => ({ input, key: identity(input, index) }));
+  if (!targets.some(({ key }) => desired.has(key))) return false;
+
+  for (const { input, key } of targets) {
+    if (input.checked === desired.has(key)) continue;
+    if (!await clickWithDelay(input)) return false;
   }
-
-  const input = [
-    ...node.querySelectorAll(
-      '.answer input[type="radio"], .answer input[type="checkbox"]'
-    ),
-  ].find((input) => String(input.value) === String(value));
-
-  if (!input) {
-    console.warn(
-      'Không tìm thấy option:',
-      'question =', question.name,
-      'value =', value
-    );
-    return false;
-  }
-
-  const clicked = await clickWithDelay(input);
-
-  if (!clicked) {
-    console.warn(
-      'Option đã rời DOM trước lúc bấm:',
-      'question =', question.name,
-      'value =', value
-    );
-
-    return false;
-  }
-
-
-  return true;
+  return targets.every(({ input, key }) => input.checked === desired.has(key));
 }
 
 // Đã bấm nút Bắt đầu trong lần tải trang này chưa. Guard nằm ở module scope vì
@@ -1015,6 +1098,7 @@ export function mountQuizExtractor(provider) {
   let observer;
   let timer;
   let stopped = false;
+  let rescanInFlight = false;
   // Tự trả lời quiz ngay khi bật công tắc, đồng thời tôn trọng giới hạn domain sẵn có.
   settingsStore.get().then(async (settings) => {
     if (stopped || settings.extensionEnabled === false || !settings.quizExportEnabled) return;
@@ -1053,17 +1137,27 @@ export function mountQuizExtractor(provider) {
     // Trang một-câu-một-trang thì Moodle nạp lại toàn trang; trang gom nhiều câu thì cần quan sát DOM.
     observer = new MutationObserver(() => {
       clearTimeout(timer);
-      timer = setTimeout(() => rescan(), RESCAN_DEBOUNCE_MS);
+      timer = setTimeout(() => runRescan(), RESCAN_DEBOUNCE_MS);
     });
     observer.observe(document.documentElement, {
       childList: true, subtree: true, attributes: true,
       attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'disabled', 'aria-disabled'],
     });
 
-    await rescan();
+    await runRescan();
   }).catch(error => recordLessonFailure(error.message || String(error), {stage: 'quiz'}));
 
-  async function rescan(manual = false) {
+  async function runRescan(manual = false) {
+    if (rescanInFlight) return;
+    rescanInFlight = true;
+    try {
+      await rescanCore(manual);
+    } finally {
+      rescanInFlight = false;
+    }
+  }
+
+  async function rescanCore(manual = false) {
     if (stopped || (await settingsStore.get()).extensionEnabled === false) return;
     clearCompletedAttemptStates();
     if (isQuizReviewPage()) return;
@@ -1210,7 +1304,7 @@ export function mountQuizExtractor(provider) {
     // MutationObserver sẽ bắt nó.
     // Gọi thêm rescan sau một khoảng ngắn để dự phòng.
     setTimeout(() => {
-      rescan();
+      runRescan();
     }, 600);
 
     return;

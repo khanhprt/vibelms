@@ -2,27 +2,15 @@ import { settingsStore } from '../shared/settings-store.js';
 
 const FORUM_JSON_RESPONSE_FORMAT = { type: 'json_object' };
 
-function withNoThinkingPrompt(messages) {
-  return messages.map((message, index) => {
-    if (index !== 0 || message.role !== 'system') return message;
-
-    return {
-      ...message,
-      content: `/no_think\n${message.content}`,
-    };
-  });
-}
-
-function createForumJsonRequest({ model, maxTokens, temperature, messages }) {
+function createForumJsonRequest({ model, maxTokens, messages }) {
   return {
     model,
     max_tokens: maxTokens,
-    temperature,
     response_format: FORUM_JSON_RESPONSE_FORMAT,
     reasoning_effort: 'none',
     enable_thinking: false,
     chat_template_kwargs: { enable_thinking: false },
-    messages: withNoThinkingPrompt(messages),
+    messages,
   };
 }
 
@@ -65,7 +53,10 @@ async function postChatCompletion({ apiKey, endpoint, body, signal }) {
     } catch {
       // Gateways may return an HTML error page instead of JSON.
     }
-    throw new Error(`LLM gateway trả về ${response.status}.${detail}`);
+    const safeEndpoint = String(endpoint).replace(/([?&](?:api[-_]?key|token)=)[^&]+/ig, '$1[redacted]');
+    throw new Error(
+      `LLM gateway trả về ${response.status}.${detail} [endpoint=${safeEndpoint}; model=${String(body?.model || 'unknown')}]`,
+    );
   }
 
   return response;
@@ -102,10 +93,21 @@ function assertHasContent(payload) {
 
 async function getAuthedSettings() {
   const settings = await settingsStore.get();
-  const { llmApiKey, llmEndpoint, llmModel } = settings;
+  // Settings may come from an exported/imported JSON file. Normalize whitespace
+  // so a copied key or endpoint does not become a different credential/URL.
+  const llmApiKey = typeof settings.llmApiKey === 'string'
+    ? settings.llmApiKey.trim()
+    : '';
+  const llmEndpoint = typeof settings.llmEndpoint === 'string' && settings.llmEndpoint.trim()
+    ? settings.llmEndpoint.trim()
+    : 'https://api.vilao.ai/v1/chat/completions';
+  const llmModel = typeof settings.llmModel === 'string' ? settings.llmModel.trim() : '';
 
   if (!llmApiKey) {
     throw new Error('Hãy nhập API Auth trong Cài đặt.');
+  }
+  if (!llmModel) {
+    throw new Error('Hãy nhập model LLM trong Cài đặt.');
   }
 
   return { llmApiKey, llmEndpoint, llmModel };
@@ -130,7 +132,6 @@ export async function generateDiscussionDraft({
     body: createForumJsonRequest({
       model: llmModel,
       maxTokens: 800,
-      temperature: 0.2,
       messages: [
         {
           role: 'system',
@@ -166,7 +167,6 @@ export async function generateForumReply({
     body: createForumJsonRequest({
       model: llmModel,
       maxTokens: 800,
-      temperature: 0.3,
       messages: [
         {
           role: 'system',
